@@ -34,6 +34,23 @@ def probe(code, mount=False):
     return result.stdout
 
 
+def run_volume_script(code):
+    result = command('run', '--rm', '--network', 'none', '--user', '10001:10001',
+                     '-v', volume + ':/app/data', helper, 'python3', '-c', code)
+    if result.stdout:
+        print(result.stdout.strip())
+    return result.stdout
+
+
+def wait_healthy(target):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if command('exec', target, 'bitcoin_price_tracker', '--healthcheck', check=False).returncode == 0:
+            return
+        time.sleep(.25)
+    raise RuntimeError('Image did not become healthy: ' + command('logs', target).stdout)
+
+
 http = '''
 import json, urllib.request, urllib.error
 base = 'http://127.0.0.1:3100'
@@ -52,7 +69,8 @@ try:
     volume_created = True
     container = command('create', '--network', 'none', '--read-only', '--cap-drop=ALL',
                         '--security-opt=no-new-privileges', '-v', volume + ':/app/data',
-                        '-e', 'BIND_ADDRESS=0.0.0.0:3100', '-e', 'SHUTDOWN_SECONDS=5', args.image).stdout.strip()
+                        '-e', 'BIND_ADDRESS=0.0.0.0:3100', '-e', 'SHUTDOWN_SECONDS=5',
+                        '-e', 'BACKGROUND_REFRESH=false', args.image).stdout.strip()
     # AUD-07 exceptions depend on these interfaces remaining unused. Inspect the
     # exact image binary, not a separately built host executable.
     with tempfile.TemporaryDirectory(prefix='btc-symbol-review-') as directory:
@@ -113,13 +131,7 @@ try:
         assert needed and needed <= reviewed, f'Review AUD-07 library exposure: {sorted(needed)}'
         print('AUD-07 release imports and linked-library exposure checks passed.')
     command('start', container)
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline:
-        if command('exec', container, 'bitcoin_price_tracker', '--healthcheck', check=False).returncode == 0:
-            break
-        time.sleep(.25)
-    else:
-        raise RuntimeError('Image did not become healthy: ' + command('logs', container).stdout)
+    wait_healthy(container)
     config = json.loads(command('inspect', container).stdout)[0]['Config']
     image_environment = dict(entry.split('=', 1) for entry in config.get('Env', []) if '=' in entry)
     assert image_environment.get('LC_ALL') == 'C', 'Review AUD-07 gettext exposure: image must use LC_ALL=C'
@@ -134,7 +146,12 @@ assert status == 503 and data['status'] == 'UNAVAILABLE'
 assert data['active_viewers'] == 0
 print('Non-root startup, configured bind address, empty health and price responses passed.')
 ''')
-    probe(http + '''
+    command('stop', '--time', '10', container)
+    assert command('inspect', '--format', '{{.State.ExitCode}}', container).stdout.strip() == '0'
+    assert 'HTTP shutdown completed' in command('logs', container).stdout
+    # Seed SQLite while the single-instance container is stopped so startup
+    # warms the in-memory StoredPriceState read cache from the seeded rows.
+    run_volume_script('''
 import os, sqlite3, time
 assert os.stat('/app/data/bitcoin_prices.db').st_uid == 10001
 conn = sqlite3.connect('/app/data/bitcoin_prices.db')
@@ -145,6 +162,10 @@ for index, (name, kind) in enumerate([('CoinGecko', 'aggregate'), ('Coinbase', '
     conn.execute('INSERT INTO source_prices(snapshot_id, source, price_usd, last_success_at_unix, quote_kind) VALUES (?, ?, ?, ?, ?)', (snapshot, name, 100000 + index * 100, now, kind))
     conn.execute("UPDATE provider_health SET attempt_outcome='success', attempted_at_unix=?, error_category=NULL, error_message=NULL, http_status=NULL WHERE source=?", (now, name))
 conn.commit()
+''')
+    command('start', container)
+    wait_healthy(container)
+    probe(http + '''
 status, data = request('/api/price')
 assert status == 200 and data['status'] == 'LIVE' and data['active_viewers'] == 0
 for active in [True, False, True, False]:
@@ -160,11 +181,12 @@ assert not startup['price']['refreshing'] and not startup['price']['refresh_succ
 assert request('/api/presence', {'session_id':'runtime-startup', 'active':False}) == (200, {'active_viewers':0})
 assert request('/health') == (200, {'status':'ok'})
 print('Seeded quote serving, cached startup registration and pause/resume passed without upstream calls.')
-''', mount=True)
+''')
     command('stop', '--time', '10', container)
     assert command('inspect', '--format', '{{.State.ExitCode}}', container).stdout.strip() == '0'
     assert 'HTTP shutdown completed' in command('logs', container).stdout
     command('start', container)
+    wait_healthy(container)
     probe(http + '''
 import sqlite3
 conn = sqlite3.connect('/app/data/bitcoin_prices.db')
