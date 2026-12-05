@@ -1,9 +1,14 @@
-use std::sync::OnceLock;
+use std::{collections::HashSet, fmt::Write as _, sync::OnceLock};
 
 use axum::{
     extract::Path,
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
+};
+
+use crate::{
+    models::{LastAttempt, PriceResponse, PriceStatus, QuoteKind, SourceFreshness},
+    news::FeedResponse,
 };
 
 pub(crate) const INDEX_HTML_TEMPLATE: &str = include_str!("ui.html");
@@ -157,6 +162,322 @@ pub(crate) fn index_html() -> &'static str {
             .replacen(LEGACY_CSS_REF, dashboard_css_path(), 1)
             .replacen(LEGACY_JS_REF, dashboard_js_path(), 1)
     })
+}
+
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_json_for_script(json: &str) -> String {
+    json.replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+fn format_usd(value: f64) -> String {
+    let negative = value.is_sign_negative() && value != 0.0;
+    let rounded = format!("{:.2}", value.abs());
+    let (int_part, frac_part) = rounded.split_once('.').unwrap_or((&rounded, "00"));
+    let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 3);
+    let len = int_part.len();
+    for (i, ch) in int_part.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            grouped.push('\u{2009}');
+        }
+        grouped.push(ch);
+    }
+    if negative {
+        format!("-${grouped}.{frac_part}")
+    } else {
+        format!("${grouped}.{frac_part}")
+    }
+}
+
+fn quote_kind_label(kind: QuoteKind) -> &'static str {
+    match kind {
+        QuoteKind::Aggregate => "aggregate",
+        QuoteKind::Spot => "spot",
+        QuoteKind::LastTrade => "last trade",
+        QuoteKind::Bid => "bid",
+        QuoteKind::Unknown => "unknown",
+    }
+}
+
+fn status_label(status: PriceStatus) -> &'static str {
+    match status {
+        PriceStatus::Live => "LIVE",
+        PriceStatus::Degraded => "DEGRADED",
+        PriceStatus::Stale => "STALE",
+        PriceStatus::Unavailable => "UNAVAILABLE",
+    }
+}
+
+pub(crate) fn render_index_html(
+    price: Option<&PriceResponse>,
+    news: Option<&FeedResponse>,
+) -> String {
+    let mut html = index_html().to_string();
+
+    if let Some(data) = price
+        && !data.sources.is_empty()
+    {
+        let label = status_label(data.status);
+        let pill_class = match data.status {
+            PriceStatus::Unavailable => "status-pill status-bad",
+            PriceStatus::Degraded | PriceStatus::Stale => "status-pill status-warn",
+            PriceStatus::Live => "status-pill",
+        };
+        html = html.replacen(
+            r#"<span class="status-pill" id="status" role="status" aria-live="polite" aria-atomic="true">Connecting</span>"#,
+            &format!(
+                r#"<span class="{pill_class}" id="status" role="status" aria-live="polite" aria-atomic="true">{label}</span>"#
+            ),
+            1,
+        );
+
+        let fallback_mean = if data.average_price.is_none() {
+            let stale_vals: Vec<f64> = data
+                .sources
+                .iter()
+                .filter(|s| s.freshness == SourceFreshness::Stale)
+                .map(|s| s.quote.price_usd)
+                .collect();
+            if stale_vals.is_empty() {
+                None
+            } else {
+                Some(stale_vals.iter().sum::<f64>() / stale_vals.len() as f64)
+            }
+        } else {
+            None
+        };
+        let (avg_class, avg_text) = match (data.average_price, fallback_mean) {
+            (Some(avg), _) => ("hero-price", format_usd(avg)),
+            (None, Some(stale_avg)) => ("hero-price hero-price--stale", format_usd(stale_avg)),
+            (None, None) => ("hero-price", "Unavailable".to_string()),
+        };
+        html = html.replacen(
+            r#"<p class="hero-price" id="avg">Loading...</p>"#,
+            &format!(
+                r#"<p class="{avg_class}" id="avg">{}</p>"#,
+                escape_html(&avg_text)
+            ),
+            1,
+        );
+
+        let coverage_text = if data.coverage.fresh_source_count > 0 {
+            format!(
+                "{} of {} sources contribute · Fresh for less than {}s",
+                data.coverage.fresh_source_count,
+                data.coverage.configured_source_count,
+                data.source_max_age_seconds
+            )
+        } else if fallback_mean.is_some() {
+            format!(
+                "0 of {} sources fresh · Showing last stored average{}",
+                data.coverage.configured_source_count,
+                if data.refreshing {
+                    " while updating"
+                } else {
+                    ""
+                }
+            )
+        } else {
+            format!(
+                "0 of {} sources contribute · Fresh for less than {}s",
+                data.coverage.configured_source_count, data.source_max_age_seconds
+            )
+        };
+        html = html.replacen(
+            r#"<p class="hero-caption" id="coverage">Waiting for source coverage…</p>"#,
+            &format!(
+                r#"<p class="hero-caption" id="coverage">{}</p>"#,
+                escape_html(&coverage_text)
+            ),
+            1,
+        );
+
+        let spread_text = data
+            .spread
+            .map(format_usd)
+            .unwrap_or_else(|| "-".to_string());
+        html = html.replacen(
+            r#"<span class="value" id="spread">-</span>"#,
+            &format!(
+                r#"<span class="value" id="spread">{}</span>"#,
+                escape_html(&spread_text)
+            ),
+            1,
+        );
+
+        html = html.replacen(
+            r#"<dd class="value" id="viewers">0</dd>"#,
+            &format!(
+                r#"<dd class="value" id="viewers">{}</dd>"#,
+                data.active_viewers
+            ),
+            1,
+        );
+
+        let mut names = Vec::new();
+        let mut seen = HashSet::new();
+        for s in &data.sources {
+            if seen.insert(s.quote.source.as_str()) {
+                names.push(s.quote.source.as_str());
+            }
+        }
+        for h in &data.provider_health {
+            if seen.insert(h.source.as_str()) {
+                names.push(h.source.as_str());
+            }
+        }
+        let mut cards = String::new();
+        for name in names {
+            let source = data.sources.iter().find(|s| s.quote.source == name);
+            let health = data
+                .provider_health
+                .iter()
+                .find(|h| h.source == name)
+                .map(|h| &h.last_attempt);
+            let value = source
+                .map(|s| format_usd(s.quote.price_usd))
+                .unwrap_or_else(|| "No quote".to_string());
+            let unit = source.map_or_else(
+                || "Waiting for a successful quote".to_string(),
+                |s| format!("USD / BTC · {}", quote_kind_label(s.quote.quote_kind)),
+            );
+            let age = source
+                .and_then(|s| s.age_seconds)
+                .map_or_else(|| "Age unknown".to_string(), |secs| format!("{secs}s"));
+            let _ = write!(
+                cards,
+                r#"<article class="source-card"><div class="panel source-card__surface"><h3 class="label">{}</h3><p class="value">{}</p><p class="source-unit">{}</p><p class="source-detail">{}</p>"#,
+                escape_html(name),
+                escape_html(&value),
+                escape_html(&unit),
+                escape_html(&age),
+            );
+            match health {
+                Some(LastAttempt::Failure { error, .. }) => {
+                    let _ = write!(
+                        cards,
+                        r#"<p class="source-error">Latest attempt failed: {}</p>"#,
+                        escape_html(&error.message)
+                    );
+                }
+                Some(LastAttempt::Success { .. }) => {}
+                _ => {
+                    cards.push_str(r#"<p class="source-detail">Latest attempt unknown</p>"#);
+                }
+            }
+            cards.push_str("</div></article>");
+        }
+        if !cards.is_empty() {
+            html = html.replacen(
+                r#"<div class="sources-grid" id="sources"><p class="empty-state">Waiting for provider quotes…</p></div>"#,
+                &format!(r#"<div class="sources-grid" id="sources">{cards}</div>"#),
+                1,
+            );
+        }
+
+        let note_text = if data.coverage.fresh_source_count > 0 {
+            format!(
+                "Showing {} contributing sources. Ages advance between server updates.",
+                data.coverage.fresh_source_count
+            )
+        } else {
+            "No fresh quotes qualify for the average. Retained quotes are shown with their ages."
+                .to_string()
+        };
+        html = html.replacen(
+            r#"<span id="note">Connecting to the price feed. Updates run while this tab is visible.</span>"#,
+            &format!(r#"<span id="note">{}</span>"#, escape_html(&note_text)),
+            1,
+        );
+
+        let mut warn_items = String::new();
+        if data.warnings.is_empty() {
+            warn_items.push_str("<li>None</li>");
+        } else {
+            for w in &data.warnings {
+                let _ = write!(warn_items, "<li>{}</li>", escape_html(w));
+            }
+        }
+        html = html.replacen(
+            r#"<ul class="warnings" id="warnings"><li>Waiting for the first report…</li></ul>"#,
+            &format!(r#"<ul class="warnings" id="warnings">{warn_items}</ul>"#),
+            1,
+        );
+    }
+
+    if let Some(feed) = news
+        && let Some(items) = feed.items.as_deref()
+        && !items.is_empty()
+    {
+        let mut list_html = String::new();
+        for item in items.iter().take(30) {
+            if !(item.link.starts_with("https://") || item.link.starts_with("http://")) {
+                continue;
+            }
+            let _ = write!(
+                list_html,
+                r#"<li><a href="{}" target="_blank" rel="noopener noreferrer">{}</a></li>"#,
+                escape_html(&item.link),
+                escape_html(&item.title),
+            );
+        }
+        if !list_html.is_empty() {
+            let status_text = if feed.refreshing {
+                "Bitcoin.com · Refreshing cached headlines"
+            } else if feed.stale {
+                "Bitcoin.com · Cached headlines — refresh temporarily unavailable"
+            } else {
+                "Bitcoin.com · RSS · Updates every 5 minutes"
+            };
+            html = html.replacen(
+                r#"<p class="feed-status" id="feed-status" role="status">Loading Bitcoin.com RSS…</p>"#,
+                &format!(
+                    r#"<p class="feed-status" id="feed-status" role="status">{status_text}</p>"#
+                ),
+                1,
+            );
+            html = html.replacen(
+                r#"<ul class="feed-list" id="feed-list"></ul>"#,
+                &format!(r#"<ul class="feed-list" id="feed-list">{list_html}</ul>"#),
+                1,
+            );
+        }
+    }
+
+    if price.is_some() || news.is_some() {
+        let boot = serde_json::json!({
+            "price": price,
+            "news": news,
+        });
+        if let Ok(raw_json) = serde_json::to_string(&boot) {
+            let safe_json = escape_json_for_script(&raw_json);
+            let script_tag = format!(
+                "<script id=\"initial-state\" type=\"application/json\">{safe_json}</script>\n    <script src=\"{}\" defer></script>",
+                dashboard_js_path()
+            );
+            let needle = format!(r#"<script src="{}" defer></script>"#, dashboard_js_path());
+            html = html.replacen(&needle, &script_tag, 1);
+        }
+    }
+
+    html
 }
 
 pub(crate) async fn security_headers(

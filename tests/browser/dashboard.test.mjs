@@ -1106,7 +1106,7 @@ test('hashed immutable assets serve matching versions across a release transitio
   });
   await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
   const context = await browser.newContext();
-  t.after(async () => { await context.close(); await new Promise(resolve => fixture.close()); });
+  t.after(async () => { await context.close(); fixture.closeAllConnections?.(); await new Promise(resolve => fixture.close(resolve)); });
   const origin = `http://127.0.0.1:${fixture.address().port}`;
   const oldPage = await context.newPage();
   await oldPage.goto(origin);
@@ -1119,4 +1119,61 @@ test('hashed immutable assets serve matching versions across a release transitio
   await text(newPage, 'status', 'LIVE');
   assert.equal(await newPage.evaluate(() => window.releaseTag), 'v2');
   assert.equal(await oldPage.evaluate(() => window.releaseTag), 'v1');
+});
+
+test('SSR initial-state hydrates live price and headlines under strict CSP without redundant news fetch', async t => {
+  const html = await readFile(new URL('../../src/ui.html', import.meta.url), 'utf8');
+  const js = await readFile(new URL('../../src/dashboard.js', import.meta.url), 'utf8');
+  const css = await readFile(new URL('../../src/dashboard.css', import.meta.url), 'utf8');
+  const ui = await readFile(new URL('../../src/ui.rs', import.meta.url), 'utf8');
+  const policy = ui.match(/"(default-src [^"]+)"/)[1];
+  const boot = {
+    price: report(),
+    news: { items: [{ title: 'SSR Headline <img src=x onerror=alert(1)>', link: 'https://news.bitcoin.com/ssr/' }], stale: false, refreshing: false },
+  };
+  const ssrHtml = html
+    .replace('<span class="status-pill" id="status" role="status" aria-live="polite" aria-atomic="true">Connecting</span>',
+      '<span class="status-pill" id="status" role="status" aria-live="polite" aria-atomic="true">LIVE</span>')
+    .replace('<p class="hero-price" id="avg">Loading...</p>', '<p class="hero-price" id="avg">$100\u2009150.00</p>')
+    .replace('<script src="/assets/dashboard.js?v=2.10.0" defer></script>',
+      `<script id="initial-state" type="application/json">${JSON.stringify(boot).replace(/<\//g, '<\\/')}</script>\n<script src="/assets/dashboard.js?v=2.10.0" defer></script>`);
+  let newsFetches = 0;
+  const fixture = createServer((req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    const hdr = { 'Content-Security-Policy': policy, 'Connection': 'close' };
+    if (url.pathname === '/assets/dashboard.css') {
+      res.writeHead(200, { ...hdr, 'Content-Type': 'text/css; charset=utf-8' });
+      res.end(css);
+    } else if (url.pathname === '/assets/dashboard.js') {
+      res.writeHead(200, { ...hdr, 'Content-Type': 'text/javascript; charset=utf-8' });
+      res.end(js);
+    } else if (url.pathname === '/api/news') {
+      newsFetches++;
+      res.writeHead(200, { ...hdr, 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(boot.news));
+    } else if (url.pathname === '/api/presence') {
+      res.writeHead(200, { ...hdr, 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ active_viewers: 3, price: report({ active_viewers: 3 }) }));
+    } else if (url.pathname === '/api/price') {
+      res.writeHead(200, { ...hdr, 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(report({ active_viewers: 3 })));
+    } else {
+      res.writeHead(200, { ...hdr, 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(ssrHtml);
+    }
+  });
+  await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
+  const context = await browser.newContext();
+  t.after(async () => { await context.close(); fixture.closeAllConnections?.(); await new Promise(resolve => fixture.close(resolve)); });
+  const page = await context.newPage();
+  const cspErrors = [];
+  page.on('pageerror', e => cspErrors.push(e.message));
+  page.on('console', m => { if (m.type() === 'error') cspErrors.push(m.text()); });
+  await page.goto(`http://127.0.0.1:${fixture.address().port}/`);
+  await text(page, 'status', 'LIVE');
+  await text(page, 'viewers', '3');
+  await text(page, 'feed-list', 'SSR Headline <img');
+  assert.equal(await page.locator('#feed-list img').count(), 0);
+  assert.equal(newsFetches, 0, 'fresh SSR headlines must skip redundant initial /api/news request');
+  assert.deepEqual(cspErrors, [], 'strict CSP must report zero errors on inert JSON boot block');
 });

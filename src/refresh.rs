@@ -206,6 +206,53 @@ pub(crate) async fn cached_prices(state: &AppState) -> (StatusCode, PriceRespons
     )
 }
 
+pub(crate) async fn read_cached_price_snapshot(state: &AppState) -> Option<PriceResponse> {
+    let stored = state.cached_price_state()?;
+    let snapshot = stored.snapshot.as_ref()?;
+    let response_now = state.clock.now_unix();
+    let active_viewers = active_viewer_count(state).await;
+    let report = state.refresh.report.lock().await.clone();
+    let refreshing = state.refresh.coordinator.try_lock().is_err();
+    let fetched_at_unix = snapshot.fetched_at_unix;
+    let fetched_age_seconds = snapshot_age_seconds(snapshot, response_now);
+    let mut evaluated = evaluate_quotes(
+        snapshot.sources.clone(),
+        &stored.provider_health,
+        response_now,
+    );
+    if !report.errors.is_empty() && evaluated.status == PriceStatus::Live {
+        evaluated.status = PriceStatus::Degraded;
+    }
+    let mut warnings = snapshot.warnings.clone();
+    warnings.splice(
+        0..0,
+        report
+            .errors
+            .into_iter()
+            .map(|error| format!("Refresh failed; serving latest SQLite snapshot: {error}")),
+    );
+    Some(PriceResponse {
+        symbol: "BTC",
+        currency: "USD",
+        sources: evaluated.sources,
+        provider_health: stored.provider_health.clone(),
+        average_price: evaluated.average_price,
+        spread: evaluated.spread,
+        status: evaluated.status,
+        coverage: evaluated.coverage,
+        source_max_age_seconds: SOURCE_MAX_AGE_SECONDS,
+        evaluated_at_unix: response_now,
+        fetched_at_unix,
+        fetched_age_seconds,
+        warnings,
+        refresh_succeeded: report.succeeded,
+        refreshing,
+        stale: evaluated.status != PriceStatus::Live,
+        active_viewers,
+        refresh_skipped_reason: None,
+    })
+}
+
 pub(crate) async fn trigger_background_refresh(state: &AppState) {
     if state.refresh.is_stopping() {
         return;

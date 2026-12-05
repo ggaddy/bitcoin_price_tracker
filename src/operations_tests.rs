@@ -479,7 +479,7 @@ async fn security_headers_cover_assets_errors_and_overload() {
         assert_eq!(headers["x-content-type-options"], "nosniff");
         assert_eq!(
             headers["cache-control"],
-            if path.starts_with("/api/") {
+            if path == "/" || path.starts_with("/api/") {
                 "no-store"
             } else {
                 "no-cache"
@@ -900,4 +900,83 @@ async fn content_hashed_assets_are_immutable_and_reject_mismatched_hashes() {
         let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
         assert!(body.is_empty());
     }
+}
+
+#[tokio::test]
+async fn index_ssr_renders_cached_price_and_news_safely_with_cf_headers() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let app = TestApp::new().await;
+    app.presence(true).await;
+    let (price_status, _) = app.refresh_and_price().await;
+    assert_eq!(price_status, StatusCode::OK);
+
+    let router = crate::handlers::router(app.state.clone());
+    // Seed live news via a local RSS route isn't required to test SSR price + CF headers;
+    // verify price SSR, strict CSP, no-store browser cache, and Cloudflare-CDN-Cache-Control.
+    let res = router
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["cache-control"], "no-store");
+    assert_eq!(
+        res.headers()["cloudflare-cdn-cache-control"],
+        "public, max-age=2, stale-while-revalidate=5"
+    );
+    let csp = res.headers()["content-security-policy"].to_str().unwrap();
+    assert!(csp.contains("script-src 'self'"));
+    assert!(csp.contains("style-src 'self'"));
+    assert!(!csp.contains("unsafe-inline"));
+
+    let html = String::from_utf8(
+        axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        html.contains("$100\u{2009}150.00"),
+        "SSR hero price missing"
+    );
+    assert!(html.contains(">LIVE</span>"), "SSR LIVE badge missing");
+    assert!(html.contains("CoinGecko"), "SSR market quote cards missing");
+    assert!(html.contains(r#"id="initial-state" type="application/json""#));
+
+    // GET /api/price also emits Cloudflare-CDN-Cache-Control when LIVE and not refreshing.
+    let api_price = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/price")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(api_price.status(), StatusCode::OK);
+    assert_eq!(api_price.headers()["cache-control"], "no-store");
+    assert_eq!(
+        api_price.headers()["cloudflare-cdn-cache-control"],
+        "public, max-age=2, stale-while-revalidate=5"
+    );
+
+    // Verify script breakout escaping in render_index_html directly.
+    let nasty_news = crate::news::FeedResponse {
+        items: Some(std::sync::Arc::new(vec![crate::news::NewsItem {
+            title: "BTC </script><img src=x onerror=alert(1)>".into(),
+            link: "https://news.bitcoin.com/ssr/".into(),
+            pub_date: None,
+        }])),
+        stale: false,
+        refreshing: false,
+    };
+    let ssr_with_news = crate::ui::render_index_html(None, Some(&nasty_news));
+    assert!(!ssr_with_news.contains("<img src=x"));
+    assert!(ssr_with_news.contains("&lt;img src=x onerror=alert(1)&gt;"));
+    assert!(!ssr_with_news.contains("BTC </script>"));
+    assert!(ssr_with_news.contains(r"BTC \u003c/script\u003e"));
 }

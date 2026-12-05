@@ -301,6 +301,16 @@
   }
 
   try {
+    const bootEl = document.getElementById("initial-state");
+    if (bootEl?.textContent) {
+      const boot = JSON.parse(bootEl.textContent);
+      if (boot?.price) {
+        try { receivePrice(boot.price, 0, performance.now()); } catch { /* Wait for live fetch. */ }
+      }
+    }
+  } catch { /* Ignore malformed SSR state. */ }
+
+  try {
     if (typeof fetch !== "function" || typeof AbortController !== "function") throw new Error("Bounded requests unavailable");
     sessionId = createSession();
     document.addEventListener("visibilitychange", () => document.hidden ? stop() : start());
@@ -371,6 +381,53 @@
     }
   }
 
+  function renderFeedItems(items) {
+    if (!Array.isArray(items)) return false;
+    const feedKey = JSON.stringify(items);
+    if (feedKey === lastFeedKey) return true;
+    const entries = document.createDocumentFragment();
+    const seen = new Set();
+    for (const item of items) {
+      const title = typeof item?.title === "string" ? item.title.trim() : "";
+      let url;
+      try { url = new URL(typeof item?.link === "string" ? item.link.trim() : ""); } catch { continue; }
+      if (!title || !["https:", "http:"].includes(url.protocol) || seen.has(url.href)) continue;
+      seen.add(url.href);
+      const li = document.createElement("li");
+      const link = document.createElement("a");
+      link.href = url.href;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = title;
+      li.append(link);
+      if (typeof item.pub_date === "string" && item.pub_date) {
+        const date = new Date(item.pub_date);
+        if (!Number.isNaN(date.getTime())) {
+          const time = document.createElement("time");
+          time.dateTime = date.toISOString();
+          time.textContent = date.toLocaleString();
+          li.append(time);
+        }
+      }
+      entries.append(li);
+      if (seen.size >= 30) break;
+    }
+    if (!seen.size) return false;
+    feedList.replaceChildren(entries);
+    feedWindow.scrollTop = 0;
+    feedBottomSince = null;
+    lastFeedKey = feedKey;
+    return true;
+  }
+
+  function applyFeedStatus(data) {
+    feedStatus.textContent = data.refreshing
+      ? "Bitcoin.com · Refreshing cached headlines"
+      : data.stale
+      ? "Bitcoin.com · Cached headlines — refresh temporarily unavailable"
+      : "Bitcoin.com · RSS · Updates every 5 minutes";
+  }
+
   async function refreshFeed() {
     if (!feedRunning || document.hidden || feedRequest) return;
     if (performance.now() < feedNextCheck) { scheduleFeed(); return; }
@@ -397,47 +454,8 @@
       if (!current()) return;
       if (request.controller.signal.aborted) throw new Error("RSS request timed out");
       if (data.refreshing) retryDelay = 2000;
-      if (!Array.isArray(data.items)) throw new Error("Missing RSS");
-      const feedKey = JSON.stringify(data.items);
-      if (feedKey !== lastFeedKey) {
-        const entries = document.createDocumentFragment();
-        const seen = new Set();
-        for (const item of data.items) {
-          const title = typeof item?.title === "string" ? item.title.trim() : "";
-          let url;
-          try { url = new URL(typeof item?.link === "string" ? item.link.trim() : ""); } catch { continue; }
-          if (!title || !["https:", "http:"].includes(url.protocol) || seen.has(url.href)) continue;
-          seen.add(url.href);
-          const li = document.createElement("li");
-          const link = document.createElement("a");
-          link.href = url.href;
-          link.target = "_blank";
-          link.rel = "noopener noreferrer";
-          link.textContent = title;
-          li.append(link);
-          if (typeof item.pub_date === "string" && item.pub_date) {
-            const date = new Date(item.pub_date);
-            if (!Number.isNaN(date.getTime())) {
-              const time = document.createElement("time");
-              time.dateTime = date.toISOString();
-              time.textContent = date.toLocaleString();
-              li.append(time);
-            }
-          }
-          entries.append(li);
-          if (seen.size >= 30) break;
-        }
-        if (!seen.size) throw new Error("No headlines");
-        feedList.replaceChildren(entries);
-        feedWindow.scrollTop = 0;
-        feedBottomSince = null;
-        lastFeedKey = feedKey;
-      }
-      feedStatus.textContent = data.refreshing
-        ? "Bitcoin.com · Refreshing cached headlines"
-        : data.stale
-        ? "Bitcoin.com · Cached headlines — refresh temporarily unavailable"
-        : "Bitcoin.com · RSS · Updates every 5 minutes";
+      if (!renderFeedItems(data.items)) throw new Error("No headlines");
+      applyFeedStatus(data);
     } catch {
       if (!current()) return;
       const retry = retryDelay < 300000 ? "retrying shortly" : "retrying in 5 minutes";
@@ -472,6 +490,19 @@
     // Retain ownership until settlement so rapid restarts cannot overlap work.
     feedRequest?.controller?.abort();
   }
+
+  try {
+    const bootEl = document.getElementById("initial-state");
+    if (bootEl?.textContent) {
+      const boot = JSON.parse(bootEl.textContent);
+      if (boot?.news?.items && renderFeedItems(boot.news.items)) {
+        applyFeedStatus(boot.news);
+        if (!boot.news.stale && !boot.news.refreshing) {
+          feedNextCheck = performance.now() + 300000;
+        }
+      }
+    }
+  } catch { /* Fall back to /api/news fetch. */ }
 
   document.addEventListener("visibilitychange", () => document.hidden ? stopFeed() : startFeed());
   window.addEventListener("pagehide", stopFeed);

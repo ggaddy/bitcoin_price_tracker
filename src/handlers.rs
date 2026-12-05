@@ -1,19 +1,23 @@
 use axum::{
     Json, Router,
     extract::State,
-    http::StatusCode,
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse},
     routing::{get, post},
 };
 use tracing::warn;
 
 use crate::{
+    models::PriceStatus,
+    news::cached_news_snapshot,
     presence::{PresenceError, PresencePayload, PresenceResponse},
-    refresh::cached_prices,
+    refresh::{cached_prices, read_cached_price_snapshot},
     state::AppState,
     storage::load_price_state,
-    ui::{index_html, preload_link_header},
+    ui::{preload_link_header, render_index_html},
 };
+
+const PRICE_CDN_CACHE_CONTROL: &str = "public, max-age=2, stale-while-revalidate=5";
 
 pub(crate) fn router(state: AppState) -> Router {
     Router::new()
@@ -34,11 +38,23 @@ pub(crate) fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn index() -> impl IntoResponse {
-    (
-        [(axum::http::header::LINK, preload_link_header())],
-        Html(index_html()),
-    )
+async fn index(State(state): State<AppState>) -> impl IntoResponse {
+    let price = read_cached_price_snapshot(&state).await;
+    let news = cached_news_snapshot(&state).await;
+    let html = render_index_html(price.as_ref(), news.as_ref());
+    let mut headers = HeaderMap::new();
+    headers.insert(header::LINK, preload_link_header());
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if price
+        .as_ref()
+        .is_some_and(|report| report.status == PriceStatus::Live && !report.refreshing)
+    {
+        headers.insert(
+            "cloudflare-cdn-cache-control",
+            HeaderValue::from_static(PRICE_CDN_CACHE_CONTROL),
+        );
+    }
+    (headers, Html(html))
 }
 
 async fn update_presence(
@@ -66,7 +82,14 @@ async fn update_presence(
 
 async fn btc_prices(State(state): State<AppState>) -> impl IntoResponse {
     let (status, price) = cached_prices(&state).await;
-    (status, Json(price))
+    let mut headers = HeaderMap::new();
+    if status == StatusCode::OK && price.status == PriceStatus::Live && !price.refreshing {
+        headers.insert(
+            "cloudflare-cdn-cache-control",
+            HeaderValue::from_static(PRICE_CDN_CACHE_CONTROL),
+        );
+    }
+    (status, headers, Json(price))
 }
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {

@@ -38,9 +38,9 @@ pub(crate) struct FeedCache {
 
 #[derive(Serialize)]
 pub(crate) struct FeedResponse {
-    items: Option<Arc<Vec<NewsItem>>>,
-    stale: bool,
-    refreshing: bool,
+    pub(crate) items: Option<Arc<Vec<NewsItem>>>,
+    pub(crate) stale: bool,
+    pub(crate) refreshing: bool,
 }
 
 fn strip_xml_comments(input: &str) -> String {
@@ -282,6 +282,19 @@ pub(crate) async fn trigger_news_refresh(state: &AppState) {
         async move { fetch_feed(&client, &endpoints.news).await },
     )
     .await;
+}
+
+pub(crate) async fn cached_news_snapshot(state: &AppState) -> Option<FeedResponse> {
+    let cache = state.news.lock().await;
+    let items = cache.items.clone()?;
+    let expired = cache.checked_at.is_none_or(|at| {
+        state.clock.now_monotonic().saturating_duration_since(at) >= REFRESH_INTERVAL
+    });
+    Some(FeedResponse {
+        items: Some(items),
+        stale: cache.stale || expired,
+        refreshing: cache.refreshing,
+    })
 }
 
 async fn news_response(
