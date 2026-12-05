@@ -192,7 +192,7 @@ class Measurement:
             status, headers, data = await exchange(self.port, path, payload,
                                                    None if local else self.source, timeout)
             metric["codes"][str(status)] += 1
-            if data.get("status") == "UNAVAILABLE" or (path == "/api/news" and not data.get("xml")):
+            if data.get("status") == "UNAVAILABLE" or (path == "/api/news" and not data.get("items")):
                 metric["unavailable"] += 1
             if (data.get("error") or "").startswith("Server busy"):
                 metric["busy"] += 1

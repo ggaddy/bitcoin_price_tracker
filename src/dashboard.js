@@ -319,7 +319,7 @@
   const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
   let feedPaused = reducedMotion.matches;
   let feedHovered = false;
-  let lastFeedXml = null;
+  let lastFeedKey = null;
   let feedRunning = false;
   let feedGeneration = 0;
   let feedRequest = null;
@@ -389,16 +389,15 @@
       if (!current()) return;
       if (request.controller.signal.aborted) throw new Error("RSS request timed out");
       if (data.refreshing) retryDelay = 2000;
-      if (typeof data.xml !== "string") throw new Error("Missing RSS");
-      if (data.xml !== lastFeedXml) {
-        const xml = new DOMParser().parseFromString(data.xml, "application/xml");
-        if (xml.querySelector("parsererror")) throw new Error("Invalid RSS");
+      if (!Array.isArray(data.items)) throw new Error("Missing RSS");
+      const feedKey = JSON.stringify(data.items);
+      if (feedKey !== lastFeedKey) {
         const entries = document.createDocumentFragment();
         const seen = new Set();
-        for (const item of xml.querySelectorAll("channel > item")) {
-          const title = item.querySelector("title")?.textContent.trim();
+        for (const item of data.items) {
+          const title = typeof item?.title === "string" ? item.title.trim() : "";
           let url;
-          try { url = new URL(item.querySelector("link")?.textContent.trim()); } catch { continue; }
+          try { url = new URL(typeof item?.link === "string" ? item.link.trim() : ""); } catch { continue; }
           if (!title || !["https:", "http:"].includes(url.protocol) || seen.has(url.href)) continue;
           seen.add(url.href);
           const li = document.createElement("li");
@@ -408,12 +407,14 @@
           link.rel = "noopener noreferrer";
           link.textContent = title;
           li.append(link);
-          const date = new Date(item.querySelector("pubDate")?.textContent);
-          if (!Number.isNaN(date.getTime())) {
-            const time = document.createElement("time");
-            time.dateTime = date.toISOString();
-            time.textContent = date.toLocaleString();
-            li.append(time);
+          if (typeof item.pub_date === "string" && item.pub_date) {
+            const date = new Date(item.pub_date);
+            if (!Number.isNaN(date.getTime())) {
+              const time = document.createElement("time");
+              time.dateTime = date.toISOString();
+              time.textContent = date.toLocaleString();
+              li.append(time);
+            }
           }
           entries.append(li);
           if (seen.size >= 30) break;
@@ -422,7 +423,7 @@
         feedList.replaceChildren(entries);
         feedWindow.scrollTop = 0;
         feedBottomSince = null;
-        lastFeedXml = data.xml;
+        lastFeedKey = feedKey;
       }
       feedStatus.textContent = data.refreshing
         ? "Bitcoin.com · Refreshing cached headlines"
@@ -432,7 +433,7 @@
     } catch {
       if (!current()) return;
       const retry = retryDelay < 300000 ? "retrying shortly" : "retrying in 5 minutes";
-      feedStatus.textContent = lastFeedXml
+      feedStatus.textContent = lastFeedKey
         ? `Bitcoin.com · Showing previous headlines — ${retry}`
         : `Bitcoin news temporarily unavailable — ${retry}`;
     } finally {

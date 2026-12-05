@@ -85,7 +85,7 @@ async function setup(t, options = {}) {
       if (options.presence) return options.presence(route, body);
       return json(route, { active_viewers: body.active ? 1 : 0 });
     }
-    if (url.endsWith('/api/news')) return options.news ? options.news(route) : json(route, { xml: null, stale: true }, 503);
+    if (url.endsWith('/api/news')) return options.news ? options.news(route) : json(route, { items: null, stale: true }, 503);
     if (url.endsWith('/api/price')) {
       prices++;
       return options.price ? options.price(route, prices) : json(route, report());
@@ -154,7 +154,7 @@ for (const kind of ['price', 'presence', 'news']) {
     const options = { origin: fixture.origin };
     if (kind === 'price') options.price = route => ++attempts === 1 ? route.continue() : json(route, report());
     if (kind === 'presence') options.presence = (route, body) => body.active && ++attempts === 1 ? route.continue() : json(route, {});
-    if (kind === 'news') options.news = route => ++attempts === 1 ? route.continue() : json(route, { xml: newsFeed('Recovered headline'), stale: false });
+    if (kind === 'news') options.news = route => ++attempts === 1 ? route.continue() : json(route, { items: newsFeed('Recovered headline'), stale: false });
     const app = await setup(t, options);
     await text(app.page, kind === 'news' ? 'feed-status' : 'status', kind === 'news' ? 'retrying shortly' : kind === 'price' ? 'OFFLINE' : 'DEGRADED');
     await tick(app.page, kind === 'news' ? 1100 : 5100);
@@ -680,11 +680,11 @@ test('network heartbeat failures remain recoverable', async t => {
 
 
 test('Bitcoin.com RSS renders safe links inside Feed activity and respects pause controls', async t => {
-  const xml = `<rss><channel>
-    <item><title><![CDATA[Bitcoin <img src=x onerror=alert(1)>]]></title><link>https://news.bitcoin.com/example/</link><pubDate>Mon, 21 Sep 2026 12:00:00 GMT</pubDate></item>
-    <item><title>Unsafe link</title><link>javascript:alert(1)</link></item>
-  </channel></rss>`;
-  const { page } = await setup(t, { reducedMotion: 'reduce', news: route => json(route, { xml, stale: false }) });
+  const items = [
+    { title: 'Bitcoin <img src=x onerror=alert(1)>', link: 'https://news.bitcoin.com/example/', pub_date: 'Mon, 21 Sep 2026 12:00:00 GMT' },
+    { title: 'Unsafe link', link: 'javascript:alert(1)' },
+  ];
+  const { page } = await setup(t, { reducedMotion: 'reduce', news: route => json(route, { items, stale: false }) });
   await text(page, 'feed-list', 'Bitcoin <img');
   assert.equal(await page.locator('.session #feed-list a').count(), 1);
   assert.equal(await page.locator('#feed-list img').count(), 0);
@@ -725,7 +725,7 @@ function holdFirstNewsResponse(stage) {
   };
 }
 
-const newsFeed = title => `<rss><channel><item><title>${title}</title><link>https://news.bitcoin.com/story/</link></item></channel></rss>`;
+const newsFeed = title => [{ title, link: 'https://news.bitcoin.com/story/' }];
 
 for (const transition of ['hide', 'pagehide']) {
   test(`RSS ${transition} aborts held headers and resumes polling once`, async t => {
@@ -733,7 +733,7 @@ for (const transition of ['hide', 'pagehide']) {
     const started = new Promise(resolve => { firstRoute = resolve; });
     const app = await setup(t, { init: holdFirstNewsResponse, news: route => {
       if (++requests === 1) { firstRoute(route); return; }
-      return json(route, { xml: newsFeed('Current headline'), stale: false });
+      return json(route, { items: newsFeed('Current headline'), stale: false });
     } });
     const held = await started;
     const status = await app.page.locator('#feed-status').textContent();
@@ -744,7 +744,7 @@ for (const transition of ['hide', 'pagehide']) {
     }, transition);
     assert.equal(await app.page.evaluate(() => window.newsSignals[0].aborted), true);
     await failed;
-    await json(held, { xml: newsFeed('Old headline'), stale: false }).catch(() => {});
+    await json(held, { items: newsFeed('Old headline'), stale: false }).catch(() => {});
     await tick(app.page, 20000);
     assert.equal(requests, 1, 'no news requests while stopped');
     assert.equal(await app.page.locator('#feed-status').textContent(), status);
@@ -770,8 +770,8 @@ for (const stage of ['headers', 'body']) {
       let requests = 0;
       const { page } = await setup(t, { init: holdFirstNewsResponse, initArg: stage,
         news: route => json(route, ++requests === 1
-          ? { xml: newsFeed('Old headline'), stale: true, refreshing: true }
-          : { xml: newsFeed('Current headline'), stale: false }) });
+          ? { items: newsFeed('Old headline'), stale: true, refreshing: true }
+          : { items: newsFeed('Current headline'), stale: false }) });
       await page.waitForFunction(() => typeof window.releaseNews === 'function');
       const status = await page.locator('#feed-status').textContent();
       await page.evaluate(resume => {
@@ -803,7 +803,7 @@ for (const stage of ['headers', 'body']) {
   test(`RSS late ${stage} failure cannot delay resumed polling`, async t => {
     let requests = 0;
     const { page } = await setup(t, { init: holdFirstNewsResponse, initArg: stage,
-      news: route => { requests++; return json(route, { xml: newsFeed('Current headline'), stale: false }); } });
+      news: route => { requests++; return json(route, { items: newsFeed('Current headline'), stale: false }); } });
     await page.waitForFunction(() => typeof window.releaseNews === 'function');
     await page.evaluate(() => {
       window.dispatchEvent(new Event('pagehide'));
@@ -820,7 +820,7 @@ for (const stage of ['headers', 'body']) {
 test('RSS stays stopped on an initially hidden page and starts once when shown', async t => {
   let requests = 0;
   const { page } = await setup(t, { init: () => { window.testHidden = true; },
-    news: route => { requests++; return json(route, { xml: newsFeed('Current headline'), stale: false }); } });
+    news: route => { requests++; return json(route, { items: newsFeed('Current headline'), stale: false }); } });
   await tick(page, 20000);
   assert.equal(requests, 0);
   await page.evaluate(() => {
@@ -846,7 +846,7 @@ test('missing AbortController reports unavailable RSS without unhandled errors o
 
 test('RSS response-body deadline preserves cached headlines and five-minute failure cadence', async t => {
   let requests = 0;
-  const app = await setup(t, { news: route => json(route, { xml: newsFeed('Cached headline'), refreshing: ++requests === 1 }),
+  const app = await setup(t, { news: route => json(route, { items: newsFeed('Cached headline'), refreshing: ++requests === 1 }),
     init: () => {
       const originalFetch = window.fetch;
       let news = 0;
@@ -882,10 +882,10 @@ test('RSS response-body deadline preserves cached headlines and five-minute fail
 
 test('RSS cold start retries promptly while prices stay available', async t => {
   let requests = 0;
-  const xml = '<rss><channel><item><title>Fresh headline</title><link>https://news.bitcoin.com/fresh/</link></item></channel></rss>';
+  const items = [{ title: 'Fresh headline', link: 'https://news.bitcoin.com/fresh/' }];
   const { page } = await setup(t, { news: route => ++requests === 1
-    ? json(route, { xml: null, stale: true, refreshing: true }, 503, { 'Retry-After': '2' })
-    : json(route, { xml, stale: false, refreshing: false }) });
+    ? json(route, { items: null, stale: true, refreshing: true }, 503, { 'Retry-After': '2' })
+    : json(route, { items, stale: false, refreshing: false }) });
   await text(page, 'feed-status', 'retrying shortly');
   await text(page, 'status', 'LIVE');
   await tick(page, 2100);
@@ -897,10 +897,10 @@ test('RSS cold start retries promptly while prices stay available', async t => {
 
 test('RSS serves old headlines during refresh and defers retries while hidden', async t => {
   let requests = 0;
-  const feed = title => `<rss><channel><item><title>${title}</title><link>https://news.bitcoin.com/story/</link></item></channel></rss>`;
+  const feed = title => [{ title, link: 'https://news.bitcoin.com/story/' }];
   const { page } = await setup(t, { news: route => ++requests === 1
-    ? json(route, { xml: feed('Cached headline'), stale: true, refreshing: true })
-    : json(route, { xml: feed('Updated headline'), stale: false, refreshing: false }) });
+    ? json(route, { items: feed('Cached headline'), stale: true, refreshing: true })
+    : json(route, { items: feed('Updated headline'), stale: false, refreshing: false }) });
   await text(page, 'feed-list', 'Cached headline');
   await text(page, 'feed-status', 'Refreshing cached');
   await page.evaluate(() => window.changeVisibility(true));
@@ -914,7 +914,7 @@ test('RSS serves old headlines during refresh and defers retries while hidden', 
 test('RSS resumes the remaining retry delay when shown before it expires', async t => {
   let requests = 0;
   const { page } = await setup(t, { news: route => json(route, {
-    xml: newsFeed(++requests === 1 ? 'Cached headline' : 'Current headline'), refreshing: requests === 1,
+    items: newsFeed(++requests === 1 ? 'Cached headline' : 'Current headline'), refreshing: requests === 1,
   }) });
   await text(page, 'feed-status', 'Refreshing cached');
   await page.evaluate(() => window.changeVisibility(true));
@@ -931,7 +931,7 @@ for (const clockShift of [-3600000, 3600000]) {
   test(`RSS retry delay survives a ${clockShift < 0 ? 'backward' : 'forward'} wall-clock change`, async t => {
     let requests = 0;
     const { page } = await setup(t, { news: route => json(route, {
-      xml: newsFeed(++requests === 1 ? 'Cached headline' : 'Current headline'), refreshing: requests === 1,
+      items: newsFeed(++requests === 1 ? 'Cached headline' : 'Current headline'), refreshing: requests === 1,
     }) });
     await text(page, 'feed-status', 'Refreshing cached');
     await page.evaluate(() => window.changeVisibility(true));
@@ -947,8 +947,8 @@ for (const clockShift of [-3600000, 3600000]) {
 }
 
 test('RSS scrolls automatically and pauses when requested', async t => {
-  const xml = '<rss><channel>' + Array.from({ length: 10 }, (_, i) => `<item><title>Bitcoin headline ${i}</title><link>https://news.bitcoin.com/story-${i}/</link></item>`).join('') + '</channel></rss>';
-  const { page } = await setup(t, { news: route => json(route, { xml, stale: false }) });
+  const items = Array.from({ length: 10 }, (_, i) => ({ title: `Bitcoin headline ${i}`, link: `https://news.bitcoin.com/story-${i}/` }));
+  const { page } = await setup(t, { news: route => json(route, { items, stale: false }) });
   await text(page, 'feed-list', 'Bitcoin headline 9');
   await tick(page, 1000);
   const top = await page.locator('#feed-window').evaluate(el => el.scrollTop);
@@ -961,8 +961,8 @@ test('RSS scrolls automatically and pauses when requested', async t => {
 
 for (const interruption of ['pause', 'hidden', 'hover', 'focus', 'manual', 'reduced-motion']) {
   test(`RSS bottom dwell restarts after ${interruption}`, async t => {
-    const xml = '<rss><channel>' + Array.from({ length: 10 }, (_, i) => `<item><title>Bitcoin headline ${i}</title><link>https://news.bitcoin.com/story-${i}/</link></item>`).join('') + '</channel></rss>';
-    const { page } = await setup(t, { news: route => json(route, { xml, stale: false }) });
+    const items = Array.from({ length: 10 }, (_, i) => ({ title: `Bitcoin headline ${i}`, link: `https://news.bitcoin.com/story-${i}/` }));
+    const { page } = await setup(t, { news: route => json(route, { items, stale: false }) });
     await text(page, 'feed-list', 'Bitcoin headline 9');
     const feed = page.locator('#feed-window');
     await feed.evaluate(el => { el.scrollTop = el.scrollHeight; });
@@ -1015,7 +1015,7 @@ test('a deployment bypasses legacy cached JavaScript and CSS', async t => {
     } else if (url.pathname.startsWith('/api/')) {
       type = 'application/json';
       body = JSON.stringify(url.pathname === '/api/news'
-        ? { stale: false, xml: '<rss><channel><item><title>Fresh RSS headline</title><link>https://news.bitcoin.com/example/</link></item></channel></rss>' }
+        ? { stale: false, items: [{ title: 'Fresh RSS headline', link: 'https://news.bitcoin.com/example/' }] }
         : url.pathname === '/api/price' ? report() : { active_viewers: 1 });
     } else body = html;
     res.writeHead(200, { 'Content-Type': type, 'Cache-Control': cache });
