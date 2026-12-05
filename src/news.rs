@@ -274,6 +274,16 @@ pub(crate) async fn bitcoin_news(
     .await
 }
 
+pub(crate) async fn trigger_news_refresh(state: &AppState) {
+    let client = state.client.clone();
+    let endpoints = state.endpoints.clone();
+    let _ = news_response(
+        state,
+        async move { fetch_feed(&client, &endpoints.news).await },
+    )
+    .await;
+}
+
 async fn news_response(
     state: &AppState,
     fetch: impl Future<Output = Result<Vec<NewsItem>, String>> + Send + 'static,
@@ -311,7 +321,8 @@ async fn news_response(
     let mut headers = HeaderMap::new();
     let stale = cache.stale || expired;
     if cache.refreshing {
-        headers.insert("retry-after", HeaderValue::from_static("2"));
+        let retry_after = if cache.items.is_none() { "1" } else { "2" };
+        headers.insert("retry-after", HeaderValue::from_static(retry_after));
     } else if cache.items.is_some() && !stale {
         headers.insert(
             "cloudflare-cdn-cache-control",
@@ -463,7 +474,10 @@ mod tests {
                     StatusCode::SERVICE_UNAVAILABLE
                 }
             );
-            assert_eq!(headers["retry-after"], "2");
+            assert_eq!(
+                headers["retry-after"],
+                if previous.is_some() { "2" } else { "1" }
+            );
             assert!(headers.get("cloudflare-cdn-cache-control").is_none());
             assert_eq!(body.items, previous);
             assert!(body.stale && body.refreshing);

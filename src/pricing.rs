@@ -1,6 +1,6 @@
 use reqwest::{Client, Response, header::RETRY_AFTER};
 use serde_json::Value;
-use tokio::join;
+use tokio::task::JoinSet;
 
 use crate::{
     config::UPSTREAM_BODY_LIMIT,
@@ -142,11 +142,51 @@ pub(crate) async fn refresh_snapshot(
     state: &AppState,
     sources: &[UpstreamSource],
 ) -> RefreshOutcome {
-    let results = fetch_selected_sources(state, sources).await;
+    let cold_start = sources.len() > 1
+        && state
+            .cached_price_state()
+            .is_none_or(|cached| cached.snapshot.is_none());
+    let mut set = JoinSet::new();
+    for &source in &UpstreamSource::ALL {
+        if sources.contains(&source) {
+            let state = state.clone();
+            set.spawn(async move {
+                let (observation, quote) = fetch_one_source(&state, source).await;
+                (source, observation, quote)
+            });
+        }
+    }
+
+    let mut collected = Vec::with_capacity(sources.len());
+    let mut early_committed = false;
+    while let Some(joined) = set.join_next().await {
+        let Ok((source, observation, quote)) = joined else {
+            continue;
+        };
+        // On a cold database with no stored snapshot, publish the first valid quote
+        // immediately so visitors do not wait on a slow/stalled provider's 5s timeout.
+        if cold_start
+            && !early_committed
+            && let Ok(ref first_quote) = quote
+            && let Ok((_, committed)) = store_refresh(
+                state.db_path.clone(),
+                vec![first_quote.clone()],
+                vec![observation.clone()],
+                state.clock.now_unix(),
+            )
+            .await
+        {
+            state.set_cached_price_state(committed);
+            early_committed = true;
+        }
+        collected.push((source, observation, quote));
+    }
+    collected.sort_by_key(|(source, _, _)| source.index());
+
     let mut refreshed = Vec::new();
     let mut failures = Vec::new();
     let mut health = Vec::new();
-    for (observation, result) in results {
+    for (_, observation, result) in collected {
         health.push(observation);
         match result {
             Ok(price) => refreshed.push(price),
@@ -267,54 +307,66 @@ async fn fetch_source(state: &AppState, provider: UpstreamSource) -> Result<f64,
     }
 }
 
+async fn fetch_one_source(
+    state: &AppState,
+    source: UpstreamSource,
+) -> (ProviderHealth, Result<StoredQuote, ProviderError>) {
+    let started = std::time::Instant::now();
+    let attempted_at_unix = state.clock.now_unix();
+    let result = fetch_source(state, source).await;
+    tracing::info!(
+        provider = source.name(),
+        duration_ms = started.elapsed().as_millis() as u64,
+        success = result.is_ok(),
+        "provider request completed"
+    );
+    let last_attempt = match &result {
+        Ok(_) => LastAttempt::Success { attempted_at_unix },
+        Err(error) => LastAttempt::Failure {
+            attempted_at_unix,
+            error: error.health_error(),
+        },
+    };
+    let quote = result.map(|price_usd| StoredQuote {
+        source: source.name().into(),
+        price_usd,
+        last_success_at_unix: Some(state.clock.now_unix()),
+        quote_kind: source.quote_kind(),
+    });
+    (
+        ProviderHealth {
+            source: source.name().into(),
+            last_attempt,
+        },
+        quote,
+    )
+}
+
+#[cfg(test)]
 async fn fetch_selected_sources(
     state: &AppState,
     sources: &[UpstreamSource],
 ) -> Vec<(ProviderHealth, Result<StoredQuote, ProviderError>)> {
-    let fetch = |source| async move {
+    let mut set = JoinSet::new();
+    for &source in &UpstreamSource::ALL {
         if sources.contains(&source) {
-            let started = std::time::Instant::now();
-            let attempted_at_unix = state.clock.now_unix();
-            let result = fetch_source(state, source).await;
-            tracing::info!(
-                provider = source.name(),
-                duration_ms = started.elapsed().as_millis() as u64,
-                success = result.is_ok(),
-                "provider request completed"
-            );
-            let last_attempt = match &result {
-                Ok(_) => LastAttempt::Success { attempted_at_unix },
-                Err(error) => LastAttempt::Failure {
-                    attempted_at_unix,
-                    error: error.health_error(),
-                },
-            };
-            let quote = result.map(|price_usd| StoredQuote {
-                source: source.name().into(),
-                price_usd,
-                last_success_at_unix: Some(state.clock.now_unix()),
-                quote_kind: source.quote_kind(),
+            let state = state.clone();
+            set.spawn(async move {
+                let (observation, quote) = fetch_one_source(&state, source).await;
+                (source, observation, quote)
             });
-            Some((
-                ProviderHealth {
-                    source: source.name().into(),
-                    last_attempt,
-                },
-                quote,
-            ))
-        } else {
-            None
         }
-    };
-    let (coingecko, coinbase, kraken, gemini) = join!(
-        fetch(UpstreamSource::CoinGecko),
-        fetch(UpstreamSource::Coinbase),
-        fetch(UpstreamSource::Kraken),
-        fetch(UpstreamSource::Gemini)
-    );
-    [coingecko, coinbase, kraken, gemini]
+    }
+    let mut collected = Vec::with_capacity(sources.len());
+    while let Some(joined) = set.join_next().await {
+        if let Ok(item) = joined {
+            collected.push(item);
+        }
+    }
+    collected.sort_by_key(|(source, _, _)| source.index());
+    collected
         .into_iter()
-        .flatten()
+        .map(|(_, obs, quote)| (obs, quote))
         .collect()
 }
 

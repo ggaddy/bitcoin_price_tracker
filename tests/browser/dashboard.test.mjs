@@ -294,6 +294,40 @@ test('empty database without active refresh still reports Unavailable', async t 
   assert.equal(await page.locator('#avg').evaluate(el => el.classList.contains('hero-price--stale')), false);
 });
 
+test('empty cold start polls adaptively at 250ms, 500ms, then 1000ms while refreshing', async t => {
+  let priceCalls = 0;
+  const app = await setup(t, {
+    presence: (route, body) => json(route, {
+      active_viewers: 1, ...(body.include_price ? { price: unavailableWithRefresh() } : {}),
+    }),
+    price: route => {
+      priceCalls++;
+      return priceCalls < 3
+        ? json(route, unavailableWithRefresh(), 503)
+        : json(route, report());
+    },
+  });
+  await text(app.page, 'status', 'UNAVAILABLE');
+  assert.equal(app.prices(), 0);
+  const retry1 = app.page.waitForResponse(response => response.url().endsWith('/api/price'));
+  await tick(app.page, 300);
+  await retry1;
+  assert.equal(app.prices(), 1, 'first cold retry fires at 250ms');
+  await tick(app.page, 300);
+  assert.equal(app.prices(), 1, 'second cold retry waits 500ms');
+  const retry2 = app.page.waitForResponse(response => response.url().endsWith('/api/price'));
+  await tick(app.page, 250);
+  await retry2;
+  assert.equal(app.prices(), 2, 'second cold retry fires by 500ms');
+  await tick(app.page, 600);
+  assert.equal(app.prices(), 2, 'third cold retry backs off to 1000ms');
+  const retry3 = app.page.waitForResponse(response => response.url().endsWith('/api/price'));
+  await tick(app.page, 450);
+  await retry3;
+  await text(app.page, 'status', 'LIVE');
+  assert.equal(app.prices(), 3);
+});
+
 function unavailableWithRefresh() { return { ...unavailable(), refreshing: true }; }
 
 test('invalid startup price falls back safely to the ordinary price endpoint', async t => {

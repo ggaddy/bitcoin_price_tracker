@@ -206,6 +206,73 @@ pub(crate) async fn cached_prices(state: &AppState) -> (StatusCode, PriceRespons
     )
 }
 
+pub(crate) async fn trigger_background_refresh(state: &AppState) {
+    if state.refresh.is_stopping() {
+        return;
+    }
+    let mut coordinator = state.refresh.coordinator.clone().lock_owned().await;
+    if state.refresh.is_stopping() {
+        return;
+    }
+    let stored = match state.cached_price_state() {
+        Some(cached) => cached,
+        None => match load_price_state(state.db_path.clone()).await {
+            Ok(loaded) => state.set_cached_price_state_if_empty(loaded),
+            Err(error) => {
+                warn!(error = %error, "background refresh skipped: failed to load SQLite state");
+                return;
+            }
+        },
+    };
+    let now_unix = state.clock.now_unix();
+    let fetched_age_seconds = stored
+        .snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot_age_seconds(snapshot, now_unix));
+    if let Some(age) = fetched_age_seconds
+        && age < REFRESH_INTERVAL_SECONDS
+    {
+        return;
+    }
+    // Use generation >= 1 so startup pre-warm runs a full 4-provider batch once
+    // on an empty database, then rotates one provider every 10s even with 0 viewers.
+    let generation = state.presence.generation().max(1);
+    let Ok(plan) = coordinator.begin(state.clock.now_monotonic(), generation) else {
+        return;
+    };
+    let state = state.clone();
+    tokio::spawn(async move {
+        if state.refresh.is_stopping() {
+            return;
+        }
+        let outcome = refresh_snapshot(&state, &plan.sources).await;
+        coordinator.complete(
+            &plan,
+            &outcome.failures,
+            state.clock.now_monotonic(),
+            state.clock.now_unix(),
+        );
+        for error in &outcome.failures {
+            warn!(error = ?error, "provider refresh failed");
+        }
+        let mut report = PriceRefreshReport::default();
+        match outcome.stored {
+            Ok(saved) => report.succeeded = saved,
+            Err(error) => {
+                warn!(error = ?error, "price refresh failed");
+                report.errors.push(error.to_string());
+            }
+        }
+        if !report.succeeded {
+            report
+                .errors
+                .extend(outcome.failures.iter().map(ToString::to_string));
+        }
+        *state.refresh.report.lock().await = report;
+        drop(coordinator);
+    });
+}
+
 fn snapshot_age_seconds(snapshot: &SnapshotRecord, now: i64) -> Option<i64> {
     // Future timestamps have unknown age; they must not suppress refresh forever
     // after the system clock moves backward or a database is copied from elsewhere.

@@ -10,6 +10,9 @@
   };
   let sessionId, running = false, generation = 0, ageTimer = null;
   let lastData = null, receivedAt = 0, ageStartedAt = 0, priceError = "", presenceError = "";
+  let coldRetries = 0;
+  const COLD_RETRY_DELAYS = [250, 500, 1000];
+  const nextColdDelay = () => COLD_RETRY_DELAYS[Math.min(coldRetries++, COLD_RETRY_DELAYS.length - 1)];
   let nextPriceRequest = 0, appliedPriceRequest = 0;
   let inactiveController = null;
 
@@ -170,6 +173,7 @@
       receivedAt = performance.now();
       ageStartedAt = requestedAt;
       priceError = "";
+      if (data.sources.length > 0) coldRetries = 0;
     }
   }
 
@@ -202,7 +206,9 @@
             if (data.price) {
               try {
                 receivePrice(data.price, priceRequest, requestedAt);
-                startupPriceDelay = data.price.refreshing === true ? 1000 : 5000;
+                startupPriceDelay = data.price.refreshing === true
+                  ? (data.price.sources.length === 0 ? nextColdDelay() : 1000)
+                  : 5000;
               } catch {
                 if (priceRequest >= appliedPriceRequest) priceError = "Startup price unavailable. Retrying automatically.";
               }
@@ -232,7 +238,8 @@
       if (running) {
         render();
         const nextDelay = owner !== generation ? 0
-          : kind === "price" && !priceError && lastData?.refreshing === true && lastData.coverage.fresh_source_count === 0 ? 1000
+          : kind === "price" && !priceError && lastData?.refreshing === true && lastData.coverage.fresh_source_count === 0
+            ? (lastData.sources.length === 0 ? nextColdDelay() : 1000)
           : 5000;
         worker.timer = setTimeout(() => poll(kind), nextDelay);
       }
@@ -279,6 +286,7 @@
     document.documentElement.classList.add("page-hidden");
     if (!running) return;
     running = false;
+    coldRetries = 0;
     generation++;
     clearInterval(ageTimer);
     ageTimer = null;

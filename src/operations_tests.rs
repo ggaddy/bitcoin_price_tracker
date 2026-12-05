@@ -244,6 +244,7 @@ async fn tracker_shutdown_drains_a_background_refresh_after_its_http_response_fi
     let mut app = TestApp::new().await;
     app.configure(RuntimeConfig {
         shutdown_seconds: 10,
+        background_refresh: false,
         ..Default::default()
     });
     app.presence(true).await;
@@ -734,4 +735,83 @@ async fn connection_lifetime_bounds_a_stalled_handler_and_frees_its_slot() {
     );
     stop.send(()).unwrap();
     assert!(server.await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn background_refresh_prewarms_prices_and_news_with_zero_viewers() {
+    use axum::{Router, routing::get};
+
+    let rss_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rss_addr = rss_listener.local_addr().unwrap();
+    let rss_server = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/news",
+            get(|| async {
+                "<rss><channel><item><title>Prewarmed Headline</title><link>https://news.bitcoin.com/prewarm/</link></item></channel></rss>"
+            }),
+        );
+        axum::serve(rss_listener, app).await.unwrap();
+    });
+
+    let mut app = TestApp::new().await;
+    let endpoints = crate::config::UpstreamEndpoints {
+        coingecko: app.state.endpoints.coingecko.clone(),
+        coinbase: app.state.endpoints.coinbase.clone(),
+        kraken: app.state.endpoints.kraken.clone(),
+        gemini: app.state.endpoints.gemini.clone(),
+        news: format!("http://{rss_addr}/news"),
+    };
+    app.state.endpoints = std::sync::Arc::new(endpoints);
+    app.configure(RuntimeConfig {
+        shutdown_seconds: 5,
+        background_refresh: true,
+        ..Default::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop_send, stop_receive) = oneshot::channel();
+    let server = tokio::spawn(crate::lifecycle::serve_tracker_until(
+        listener,
+        app.state.clone(),
+        async {
+            stop_receive.await.unwrap();
+        },
+    ));
+
+    // Zero viewers have registered, yet startup pre-warm should populate both price and news caches.
+    let client = reqwest::Client::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let price_res = client
+            .get(format!("http://{address}/api/price"))
+            .send()
+            .await
+            .unwrap();
+        let news_res = client
+            .get(format!("http://{address}/api/news"))
+            .send()
+            .await
+            .unwrap();
+        let price_status = price_res.status();
+        let price_body: serde_json::Value = price_res.json().await.unwrap();
+        let news_status = news_res.status();
+        let news_body: serde_json::Value = news_res.json().await.unwrap();
+        if price_status == StatusCode::OK
+            && news_status == StatusCode::OK
+            && price_body["status"] == "LIVE"
+            && price_body["active_viewers"] == 0
+            && news_body["items"][0]["title"] == "Prewarmed Headline"
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "background pre-warm did not populate live prices and news: price=({price_status}, {price_body}) news=({news_status}, {news_body})",
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    stop_send.send(()).unwrap();
+    assert_eq!(server.await.unwrap(), Ok(()));
+    rss_server.abort();
 }

@@ -1648,3 +1648,42 @@ async fn cached_price_reads_serve_from_memory_without_touching_sqlite() {
     assert_eq!(still_cached_status, StatusCode::OK);
     std::fs::rename(&moved, &app.state.db_path).unwrap();
 }
+
+#[tokio::test]
+async fn cold_start_incremental_commit_publishes_first_quote_while_slow_provider_stalls() {
+    let app = TestApp::new().await;
+    let slow = app.upstreams.provider(UpstreamSource::CoinGecko);
+    let release = slow.hold_responses();
+    app.presence(true).await;
+
+    // Trigger cold-start refresh; CoinGecko is held while Coinbase/Kraken/Gemini respond immediately.
+    let (initial_status, initial) = app.price().await;
+    assert_eq!(initial_status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(initial["refreshing"], true);
+
+    // Wait briefly for the incremental cold-start commit while CoinGecko is still held.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let (status, body) = app.price().await;
+        if status == StatusCode::OK {
+            assert_eq!(body["refreshing"], true);
+            assert!(body["average_price"].is_f64());
+            assert!(!body["sources"].as_array().unwrap().is_empty());
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cold-start incremental commit did not publish first quote while slow provider stalled"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Release slow provider and verify all 4 quotes converge cleanly in one single batch.
+    release.add_permits(1);
+    app.wait_for_refresh().await;
+    let (final_status, final_body) = app.price().await;
+    assert_eq!(final_status, StatusCode::OK);
+    assert_eq!(final_body["status"], "LIVE");
+    assert_eq!(final_body["sources"].as_array().unwrap().len(), 4);
+    assert_eq!(app.upstreams.request_counts(), [1; 4]);
+}

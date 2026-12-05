@@ -42,10 +42,39 @@ pub(crate) async fn serve_tracker_until(
         max_connections: state.config.max_connections,
         ..Default::default()
     };
+    let (bg_stop_tx, mut bg_stop_rx) = watch::channel(false);
+    let bg_task = state.config.background_refresh.then(|| {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let interval = Duration::from_secs(crate::config::REFRESH_INTERVAL_SECONDS as u64);
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = bg_stop_rx.changed() => break,
+                    _ = ticker.tick() => {
+                        if state.refresh.is_stopping() {
+                            break;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = bg_stop_rx.changed() => break,
+                            () = async {
+                                crate::refresh::trigger_background_refresh(&state).await;
+                                crate::news::trigger_news_refresh(&state).await;
+                            } => {}
+                        }
+                    }
+                }
+            }
+        })
+    });
     let deadline = OnceLock::new();
     let stop = async {
         shutdown.await;
         state.refresh.stop();
+        let _ = bg_stop_tx.send(true);
         let _ = deadline.set(tokio::time::Instant::now() + grace);
     };
     serve_until(
@@ -56,6 +85,9 @@ pub(crate) async fn serve_tracker_until(
         limits,
     )
     .await?;
+    if let Some(task) = bg_task {
+        let _ = task.await;
+    }
     // Background price work owns the refresh guard through its database commit.
     // Drain it within the same shutdown budget, not an additional grace period.
     if let Some(deadline) = deadline.get() {
