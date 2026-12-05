@@ -24,6 +24,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -117,10 +118,46 @@ async def exchange(port, path, payload=None, source=None, timeout=8):
 
 
 class Mocks:
+    """Runs mock upstream servers on a dedicated event-loop thread so generator bursts cannot skew dispatch timestamps."""
+
     def __init__(self):
         self.mode = "healthy"
         self.events = []
         self.tasks = set()
+        self._loop = None
+        self._server = None
+        self._thread = None
+        self._ready = threading.Event()
+        self._error = None
+        self.port = None
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run, name="mock-upstreams", daemon=True)
+        self._thread.start()
+        if not self._ready.wait(timeout=5):
+            raise RuntimeError("Mock upstream server failed to start")
+        if self._error is not None:
+            raise self._error
+        return self.port
+
+    def _run(self):
+        loop = asyncio.new_event_loop()
+        self._loop = loop
+        asyncio.set_event_loop(loop)
+        try:
+            self._server = loop.run_until_complete(asyncio.start_server(self.handle, "127.0.0.1", 0))
+            self.port = self._server.sockets[0].getsockname()[1]
+        except Exception as exc:
+            self._error = exc
+            self._ready.set()
+            loop.close()
+            return
+        self._ready.set()
+        try:
+            loop.run_forever()
+        finally:
+            loop.run_until_complete(self._shutdown())
+            loop.close()
 
     async def handle(self, reader, writer):
         task = asyncio.current_task()
@@ -154,11 +191,20 @@ class Mocks:
             with contextlib.suppress(OSError):
                 await writer.wait_closed()
 
-    async def stop(self):
+    async def _shutdown(self):
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
         pending = list(self.tasks)
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
+
+    async def stop(self):
+        if self._loop is not None and self._loop.is_running():
+            self._loop.call_soon_threadsafe(self._loop.stop)
+        if self._thread is not None:
+            await asyncio.to_thread(self._thread.join, 5)
 
 
 def process_sample(pid):
@@ -358,77 +404,74 @@ def build_fixture():
 
 async def run_case(binary, source, scenario, count, ramp, seconds, cold_start=False):
     mocks = Mocks()
-    server = await asyncio.start_server(mocks.handle, "127.0.0.1", 0)
+    mock_port = mocks.start()
     process = None
     try:
-        async with server:
-            with tempfile.TemporaryDirectory(prefix="btc-load-") as directory:
-                env = dict(os.environ, BTC_LOAD_DIRECTORY=directory,
-                           BTC_LOAD_UPSTREAM=f"127.0.0.1:{server.sockets[0].getsockname()[1]}")
-                with open(Path(directory) / "fixture.log", "w+") as log:
-                    process = subprocess.Popen([str(binary), "--ignored", "--exact", "load_fixture::serve", "--nocapture"],
-                                               env=env, cwd=ROOT, stdout=log, stderr=log)
-                    try:
-                        for _ in range(150):
-                            ready = Path(directory) / "ready.json"
-                            if ready.exists():
-                                try:
-                                    config = json.loads(ready.read_text())
-                                    break
-                                except json.JSONDecodeError:
-                                    pass
-                            if process.poll() is not None:
-                                log.seek(0)
-                                raise RuntimeError(log.read())
-                            await asyncio.sleep(0.1)
-                        else:
-                            raise RuntimeError("Fixture startup deadline exceeded")
-                        port = int(config["address"].rsplit(":", 1)[1])
-                        if not cold_start:
-                            # Seed real quotes before contention; remove only our warm-up viewer.
-                            seed = {"session_id": "warmup", "active": True, "include_price": True}
-                            await exchange(port, "/api/presence", seed, timeout=3)
-                            for _ in range(100):
-                                status, _, _ = await exchange(port, "/api/price")
-                                if status == 200:
-                                    break
-                                await asyncio.sleep(0.05)
-                            else:
-                                raise RuntimeError("Local providers did not seed a quote")
-                            await exchange(port, "/api/presence", dict(seed, active=False), timeout=3)
-                        mocks.mode = scenario
-                        measurement = Measurement(port, source, ramp, seconds)
-                        generator_cpu = time.process_time()
-                        await asyncio.gather(
-                            *(measurement.viewer(index, count, ramp) for index in range(count)),
-                            measurement.loop("health_remote", "/health", delay=0),
-                            measurement.loop("health_loopback", "/health", delay=0, local=True),
-                            measurement.loop("cached_price_probe", "/api/price", delay=0),
-                            measurement.monitor(process.pid))
-                        result = {"type": "case", "scenario": scenario, "viewers": count,
-                                  "cold_start": cold_start,
-                                  "ramp_seconds": ramp, "settle_seconds": 10, "steady_seconds": seconds,
-                                  "wall_seconds": round(time.monotonic() - measurement.started, 3),
-                                  "config": config, **measurement.report(),
-                                  "upstream_cadence": cadence(mocks.events, measurement.started),
-                                  "generator_cpu_percent_one_core": round(100 * (time.process_time() - generator_cpu)
-                                                                          / (time.monotonic() - measurement.started), 2),
-                                  "generator_peak_rss_mib_since_start": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 2)}
-                    finally:
-                        if process.poll() is None:
-                            process.send_signal(signal.SIGTERM)
-                        try:
-                            await asyncio.to_thread(process.wait, 32)
-                        except subprocess.TimeoutExpired:
-                            process.kill()
-                            await asyncio.to_thread(process.wait)
-                        if process.returncode:
+        with tempfile.TemporaryDirectory(prefix="btc-load-") as directory:
+            env = dict(os.environ, BTC_LOAD_DIRECTORY=directory,
+                       BTC_LOAD_UPSTREAM=f"127.0.0.1:{mock_port}")
+            with open(Path(directory) / "fixture.log", "w+") as log:
+                process = subprocess.Popen([str(binary), "--ignored", "--exact", "load_fixture::serve", "--nocapture"],
+                                           env=env, cwd=ROOT, stdout=log, stderr=log)
+                try:
+                    for _ in range(150):
+                        ready = Path(directory) / "ready.json"
+                        if ready.exists():
+                            try:
+                                config = json.loads(ready.read_text())
+                                break
+                            except json.JSONDecodeError:
+                                pass
+                        if process.poll() is not None:
                             log.seek(0)
-                            raise RuntimeError(f"Fixture exited {process.returncode}: {log.read()}")
-                    return result
+                            raise RuntimeError(log.read())
+                        await asyncio.sleep(0.1)
+                    else:
+                        raise RuntimeError("Fixture startup deadline exceeded")
+                    port = int(config["address"].rsplit(":", 1)[1])
+                    if not cold_start:
+                        # Seed real quotes before contention; remove only our warm-up viewer.
+                        seed = {"session_id": "warmup", "active": True, "include_price": True}
+                        await exchange(port, "/api/presence", seed, timeout=3)
+                        for _ in range(100):
+                            status, _, _ = await exchange(port, "/api/price")
+                            if status == 200:
+                                break
+                            await asyncio.sleep(0.05)
+                        else:
+                            raise RuntimeError("Local providers did not seed a quote")
+                        await exchange(port, "/api/presence", dict(seed, active=False), timeout=3)
+                    mocks.mode = scenario
+                    measurement = Measurement(port, source, ramp, seconds)
+                    generator_cpu = time.process_time()
+                    await asyncio.gather(
+                        *(measurement.viewer(index, count, ramp) for index in range(count)),
+                        measurement.loop("health_remote", "/health", delay=0),
+                        measurement.loop("health_loopback", "/health", delay=0, local=True),
+                        measurement.loop("cached_price_probe", "/api/price", delay=0),
+                        measurement.monitor(process.pid))
+                    result = {"type": "case", "scenario": scenario, "viewers": count,
+                              "cold_start": cold_start,
+                              "ramp_seconds": ramp, "settle_seconds": 10, "steady_seconds": seconds,
+                              "wall_seconds": round(time.monotonic() - measurement.started, 3),
+                              "config": config, **measurement.report(),
+                              "upstream_cadence": cadence(list(mocks.events), measurement.started),
+                              "generator_cpu_percent_one_core": round(100 * (time.process_time() - generator_cpu)
+                                                                      / (time.monotonic() - measurement.started), 2),
+                              "generator_peak_rss_mib_since_start": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 2)}
+                finally:
+                    if process.poll() is None:
+                        process.send_signal(signal.SIGTERM)
+                    try:
+                        await asyncio.to_thread(process.wait, 32)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        await asyncio.to_thread(process.wait)
+                    if process.returncode:
+                        log.seek(0)
+                        raise RuntimeError(f"Fixture exited {process.returncode}: {log.read()}")
+                return result
     finally:
-        server.close()
-        await server.wait_closed()
         await mocks.stop()
 
 

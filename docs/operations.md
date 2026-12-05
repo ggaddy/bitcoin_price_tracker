@@ -105,6 +105,7 @@ the offending variable name.
 | `REQUEST_CONCURRENCY` | `64` | `1`–`1024` per request group |
 | `MAX_CONNECTIONS` | `128` | `1`–`4096` remote TCP connections (plus `min(MAX_CONNECTIONS, 4)` loopback slots) |
 | `SHUTDOWN_SECONDS` | `25` | `1`–`120` |
+| `BACKGROUND_REFRESH` | `true` | `true`/`1` or `false`/`0` (startup pre-warm + periodic 10s price / 5m RSS refresh independent of viewer presence) |
 | `RUST_LOG` | `bitcoin_price_tracker=info` locally; `info` in image | `tracing-subscriber` env filter |
 
 ### Request budgets and connection bounds
@@ -153,9 +154,13 @@ the offending variable name.
   clients fetch the matching hashed assets within milliseconds of loading HTML.
   Behind Cloudflare (`bitcoin.gaddy.it`), edge caching of immutable `/assets/*`
   retains previous-release hashed bundles across container restarts and rollbacks.
-- `/api/*` and `/health` return `Cache-Control: no-store` to browsers. Fresh
-  `/api/news` responses also emit `Cloudflare-CDN-Cache-Control` for optional
-  edge Cache Rules.
+- `GET /` (server-rendered initial price and headlines), `/api/*`, and `/health`
+  return `Cache-Control: no-store` to browsers. Fresh `LIVE` (non-refreshing)
+  `GET /` and `GET /api/price` responses also emit
+  `Cloudflare-CDN-Cache-Control: public, max-age=2, stale-while-revalidate=5`,
+  and fresh `GET /api/news` responses emit
+  `Cloudflare-CDN-Cache-Control: public, max-age=60, stale-while-revalidate=240`
+  for optional Cloudflare Cache Rules.
 
 ## Logging and clock synchronization
 

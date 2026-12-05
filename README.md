@@ -20,9 +20,10 @@ Open `http://localhost:3000` in a visible browser tab.
 - Prices persist to `data/bitcoin_prices.db` by default (only the latest merged
   snapshot and per-provider health are retained; this is not a historical
   time-series database).
-- An empty database is healthy (`GET /health` returns `200`), while
-  `GET /api/price` returns HTTP `503` with status `UNAVAILABLE` until an active
-  viewer triggers a background refresh that commits a valid quote.
+- An empty database is healthy (`GET /health` returns `200`). On startup,
+  background pre-warm (`BACKGROUND_REFRESH=true` by default) begins fetching
+  quotes and RSS headlines immediately; `GET /api/price` returns HTTP `503`
+  with status `UNAVAILABLE` only until the first valid quote commits.
 
 ## How it works
 
@@ -30,16 +31,22 @@ Open `http://localhost:3000` in a visible browser tab.
   Coinbase (`spot`), Kraken (`last_trade`), and Gemini (`bid`) quotes. Only
   configured providers with observation ages under 90 seconds contribute to
   `average_price` and `spread`.
-- **Viewer-driven background refreshes:** Visible tabs generate an in-memory
-  session ID and send `POST /api/presence` heartbeats every 5 seconds (15s TTL;
-  hidden tabs pause and send inactive presence). Reads always return stored
-  SQLite data without waiting for upstream I/O; one background refresh runs at a
-  time, gated to at most once every 10 seconds with per-provider exponential
-  backoff (`10s` → `300s`, honoring longer `Retry-After` hints).
-- **Isolated RSS feed:** `GET /api/news` caches Bitcoin.com RSS XML in memory
-  for 5 minutes with a single background refresh (12s timeout) and its own
-  request concurrency budget so feed stalls never block price reads or health
-  probes.
+- **In-memory read cache and background refreshes:** Visible tabs generate an
+  in-memory session ID and send `POST /api/presence` heartbeats every 5 seconds
+  (15s TTL; hidden tabs pause and send inactive presence). Price reads serve
+  from an in-process read cache synced atomically on every SQLite commit
+  without waiting for upstream I/O or blocking SQLite threads; one background
+  refresh runs at a time (triggered by startup pre-warm, periodic background
+  refresh when `BACKGROUND_REFRESH=true`, or active viewers), gated to at most
+  once every 10 seconds with per-provider exponential backoff (`10s` → `300s`,
+  honoring longer `Retry-After` hints).
+- **Server-rendered initial shell and isolated RSS feed:** `GET /` injects the
+  latest cached price and headlines directly into HTML under strict CSP with
+  content-hashed immutable `/assets/dashboard.<hash>.{css,js}` bundles and
+  `Link: rel=preload` hints. `GET /api/news` parses Bitcoin.com RSS server-side
+  into up to 30 validated JSON headline items cached in memory for 5 minutes
+  with a single background refresh (12s timeout) and its own request concurrency
+  budget so feed stalls never block price reads or health probes.
 - **Single-instance design:** Run one application process per SQLite database
   behind a TLS-terminating reverse proxy. Presence, request budgets, refresh
   locks, and provider cooldowns are process-local.
