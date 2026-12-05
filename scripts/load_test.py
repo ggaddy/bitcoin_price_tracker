@@ -17,6 +17,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import random
 import resource
 import signal
 import socket
@@ -183,6 +184,7 @@ class Measurement:
         self.max_active = 0
         self.lags = []
         self.samples = []
+        self.rng = random.Random(20261102)
 
     async def request(self, group, path, payload=None, timeout=8, local=False):
         started = time.monotonic()
@@ -216,9 +218,24 @@ class Measurement:
 
     async def loop(self, group, path, payload=None, delay=5, timeout=8, local=False):
         await self.sleep(delay)
+        cold_retries = 0
+        cold_delays = (0.25, 0.5, 1.0)
         while time.monotonic() < self.end:
-            await self.request(group, path, payload, timeout, local)
-            await self.sleep(5 if group in ("price", "heartbeat") else 1)
+            status, _, data = await self.request(group, path, payload, timeout, local)
+            if group in ("price", "heartbeat"):
+                if group == "price" and status == 503 and data.get("status") == "UNAVAILABLE" and data.get("refreshing"):
+                    next_delay = cold_delays[min(cold_retries, len(cold_delays) - 1)]
+                    cold_retries += 1
+                elif status != 200:
+                    # Match dashboard.js bounded 1-5s jitter on overload/transport retries.
+                    next_delay = self.rng.uniform(1.0, 5.0)
+                else:
+                    if group == "price":
+                        cold_retries = 0
+                    next_delay = 5.0
+                await self.sleep(next_delay)
+            else:
+                await self.sleep(1)
 
     async def news(self):
         while time.monotonic() < self.end:
@@ -237,12 +254,19 @@ class Measurement:
         # Feed and initial admission are independent, as in dashboard.js.
         feed = asyncio.create_task(self.news())
         try:
-            _, _, data = await self.request("admission", "/api/presence",
-                                           dict(payload, include_price=True), timeout=3)
+            adm_status, _, data = await self.request("admission", "/api/presence",
+                                                     dict(payload, include_price=True), timeout=3)
             price = data.get("price")
-            delay = (1 if price.get("refreshing") else 5) if price else 0
+            if price:
+                if price.get("refreshing"):
+                    delay = 0.25 if not price.get("sources") else 1.0
+                else:
+                    delay = 5.0
+            else:
+                delay = 0.0
+            heartbeat_delay = 5.0 if adm_status == 200 else self.rng.uniform(1.0, 5.0)
             await asyncio.gather(
-                self.loop("heartbeat", "/api/presence", payload, timeout=3),
+                self.loop("heartbeat", "/api/presence", payload, delay=heartbeat_delay, timeout=3),
                 self.loop("price", "/api/price", delay=delay), feed)
         finally:
             feed.cancel()

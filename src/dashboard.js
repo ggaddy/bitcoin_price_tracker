@@ -13,6 +13,8 @@
   let coldRetries = 0;
   const COLD_RETRY_DELAYS = [250, 500, 1000];
   const nextColdDelay = () => COLD_RETRY_DELAYS[Math.min(coldRetries++, COLD_RETRY_DELAYS.length - 1)];
+  // Desynchronize retries after overload/transport failures across a bounded 1-5s window.
+  const retryJitterMs = () => 1000 + Math.floor(Math.random() * 4000);
   let nextPriceRequest = 0, appliedPriceRequest = 0;
   let inactiveController = null;
 
@@ -190,6 +192,7 @@
     worker.controller = controller;
     const deadline = setTimeout(() => controller.abort(), worker.timeout);
     let startupPriceDelay = null;
+    let failed = false;
     try {
       const response = await fetch(kind === "price" ? "/api/price" : "/api/presence", kind === "price"
         ? { signal: controller.signal, cache: "no-store" }
@@ -224,6 +227,7 @@
         }
       }
     } catch {
+      failed = true;
       if (running && owner === generation) {
         if (kind === "presence") presenceError = "Viewer heartbeat unavailable. Retrying automatically.";
         else if (priceRequest >= appliedPriceRequest) priceError = "Price update unavailable; retained quotes may be out of date. Retrying automatically.";
@@ -238,6 +242,7 @@
       if (running) {
         render();
         const nextDelay = owner !== generation ? 0
+          : failed ? retryJitterMs()
           : kind === "price" && !priceError && lastData?.refreshing === true && lastData.coverage.fresh_source_count === 0
             ? (lastData.sources.length === 0 ? nextColdDelay() : 1000)
           : 5000;

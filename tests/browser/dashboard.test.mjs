@@ -1177,3 +1177,28 @@ test('SSR initial-state hydrates live price and headlines under strict CSP witho
   assert.equal(newsFetches, 0, 'fresh SSR headlines must skip redundant initial /api/news request');
   assert.deepEqual(cspErrors, [], 'strict CSP must report zero errors on inert JSON boot block');
 });
+
+for (const [label, randVal, expectedMin, expectedMax] of [
+  ['low bound (1000ms)', 0.0, 950, 1050],
+  ['high bound (~4996ms)', 0.999, 4900, 5050],
+]) {
+  test(`failed presence and price retries apply bounded jitter: ${label}`, async t => {
+    let failPresence = true, failPrice = true;
+    const app = await setup(t, {
+      init: r => { Math.random = () => r; },
+      initArg: randVal,
+      presence: route => failPresence ? json(route, {}, 503) : json(route, { active_viewers: 1 }),
+      price: route => failPrice ? json(route, {}, 503) : json(route, report()),
+    });
+    await text(app.page, 'status', 'OFFLINE');
+    const initialPriceCalls = app.prices();
+    failPresence = false;
+    failPrice = false;
+    await tick(app.page, expectedMin);
+    assert.equal(app.prices(), initialPriceCalls, 'retry must wait at least the jittered lower bound');
+    const recovered = app.page.waitForResponse(res => res.url().endsWith('/api/price'));
+    await tick(app.page, expectedMax - expectedMin);
+    await recovered;
+    await text(app.page, 'status', 'LIVE');
+  });
+}
