@@ -1067,3 +1067,56 @@ test('a deployment bypasses legacy cached JavaScript and CSS', async t => {
   assert.equal(await page.evaluate(() => window.legacyDashboard), undefined);
   assert.equal(await page.locator('#feed-window').evaluate(el => getComputedStyle(el).height), '180px');
 });
+
+test('hashed immutable assets serve matching versions across a release transition', async t => {
+  const html = (await readFile(new URL('../../src/ui.html', import.meta.url), 'utf8'));
+  const js = await readFile(new URL('../../src/dashboard.js', import.meta.url), 'utf8');
+  const css = await readFile(new URL('../../src/dashboard.css', import.meta.url), 'utf8');
+  const oldCss = '/assets/dashboard.aaaaaaaaaaaaaaaa.css';
+  const oldJs = '/assets/dashboard.bbbbbbbbbbbbbbbb.js';
+  const newCss = '/assets/dashboard.cccccccccccccccc.css';
+  const newJs = '/assets/dashboard.dddddddddddddddd.js';
+  const renderHtml = (cssUrl, jsUrl) => html
+    .replace('/assets/dashboard.css?v=2.10.1', cssUrl)
+    .replace('/assets/dashboard.js?v=2.10.0', jsUrl);
+  let release = 1;
+  const fixture = createServer((req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    if (url.pathname === oldCss || url.pathname === newCss) {
+      res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8', 'Cache-Control': 'public, max-age=31536000, immutable' });
+      res.end(css);
+    } else if (url.pathname === oldJs) {
+      res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'public, max-age=31536000, immutable' });
+      res.end('window.releaseTag = "v1";\n' + js);
+    } else if (url.pathname === newJs) {
+      res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'public, max-age=31536000, immutable' });
+      res.end('window.releaseTag = "v2";\n' + js);
+    } else if (url.pathname.startsWith('/assets/')) {
+      res.writeHead(404, { 'Cache-Control': 'no-store' });
+      res.end();
+    } else if (url.pathname.startsWith('/api/')) {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(url.pathname === '/api/news'
+        ? { stale: false, items: [{ title: 'Hashed asset headline', link: 'https://news.bitcoin.com/example/' }] }
+        : url.pathname === '/api/price' ? report() : { active_viewers: 1, price: report() }));
+    } else {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+      res.end(release === 1 ? renderHtml(oldCss, oldJs) : renderHtml(newCss, newJs));
+    }
+  });
+  await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
+  const context = await browser.newContext();
+  t.after(async () => { await context.close(); await new Promise(resolve => fixture.close()); });
+  const origin = `http://127.0.0.1:${fixture.address().port}`;
+  const oldPage = await context.newPage();
+  await oldPage.goto(origin);
+  await text(oldPage, 'status', 'LIVE');
+  assert.equal(await oldPage.evaluate(() => window.releaseTag), 'v1');
+  // Transition to release 2: a new tab loads v2 hashed assets while v1 stays intact.
+  release = 2;
+  const newPage = await context.newPage();
+  await newPage.goto(origin);
+  await text(newPage, 'status', 'LIVE');
+  assert.equal(await newPage.evaluate(() => window.releaseTag), 'v2');
+  assert.equal(await oldPage.evaluate(() => window.releaseTag), 'v1');
+});

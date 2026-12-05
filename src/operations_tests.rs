@@ -815,3 +815,89 @@ async fn background_refresh_prewarms_prices_and_news_with_zero_viewers() {
     assert_eq!(server.await.unwrap(), Ok(()));
     rss_server.abort();
 }
+
+#[tokio::test]
+async fn content_hashed_assets_are_immutable_and_reject_mismatched_hashes() {
+    use crate::ui::{dashboard_css_path, dashboard_js_path};
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let app = TestApp::new().await;
+    let router = crate::handlers::router(app.state.clone());
+    let css_path = dashboard_css_path();
+    let js_path = dashboard_js_path();
+
+    // GET / embeds the exact content-hashed asset URLs and Link preload hints.
+    let index = router
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(index.status(), StatusCode::OK);
+    let link = index.headers()["link"].to_str().unwrap();
+    assert!(link.contains(css_path) && link.contains(js_path));
+    let html = String::from_utf8(
+        axum::body::to_bytes(index.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains(css_path) && html.contains(js_path));
+
+    // Exact hashed URLs serve immutable cache lifetimes, matching ETags, and security headers.
+    for (path, expected_type) in [
+        (css_path, "text/css; charset=utf-8"),
+        (js_path, "text/javascript; charset=utf-8"),
+    ] {
+        let res = router
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["content-type"], expected_type);
+        assert_eq!(
+            res.headers()["cache-control"],
+            "public, max-age=31536000, immutable"
+        );
+        assert!(res.headers().contains_key("content-security-policy"));
+        let etag = res.headers()["etag"].to_str().unwrap().to_string();
+
+        let not_modified = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("if-none-match", etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            not_modified.headers()["cache-control"],
+            "public, max-age=31536000, immutable"
+        );
+    }
+
+    // Mismatched or unknown hashes must return 404 with no-store and never serve current bytes.
+    let wrong_ext = css_path.replace(".css", ".js");
+    for bad in [
+        "/assets/dashboard.0000000000000000.css",
+        "/assets/dashboard.0000000000000000.js",
+        wrong_ext.as_str(),
+        "/assets/unknown.css",
+    ] {
+        let res = router
+            .clone()
+            .oneshot(Request::builder().uri(bad).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "bad path: {bad}");
+        assert_eq!(res.headers()["cache-control"], "no-store");
+        let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+        assert!(body.is_empty());
+    }
+}

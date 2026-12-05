@@ -12,7 +12,7 @@ use crate::{
     refresh::cached_prices,
     state::AppState,
     storage::load_price_state,
-    ui::INDEX_HTML,
+    ui::{index_html, preload_link_header},
 };
 
 pub(crate) fn router(state: AppState) -> Router {
@@ -21,6 +21,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/assets/dashboard.js", get(crate::ui::dashboard_js))
         .route("/assets/dashboard.css", get(crate::ui::dashboard_css))
+        .route("/assets/{file}", get(crate::ui::hashed_asset))
         .route("/api/price", get(btc_prices))
         .route("/api/news", get(crate::news::bitcoin_news))
         .route("/api/presence", post(update_presence))
@@ -33,8 +34,11 @@ pub(crate) fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn index() -> Html<&'static str> {
-    Html(INDEX_HTML)
+async fn index() -> impl IntoResponse {
+    (
+        [(axum::http::header::LINK, preload_link_header())],
+        Html(index_html()),
+    )
 }
 
 async fn update_presence(
