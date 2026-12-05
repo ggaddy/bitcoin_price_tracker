@@ -36,8 +36,22 @@ pub(crate) struct FeedCache {
     refreshing: bool,
 }
 
+fn serialize_arc_items<S>(
+    items: &Option<Arc<Vec<NewsItem>>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match items {
+        Some(list) => serializer.serialize_some(list.as_slice()),
+        None => serializer.serialize_none(),
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct FeedResponse {
+    #[serde(serialize_with = "serialize_arc_items")]
     pub(crate) items: Option<Arc<Vec<NewsItem>>>,
     pub(crate) stale: bool,
     pub(crate) refreshing: bool,
