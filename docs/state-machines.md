@@ -181,12 +181,12 @@ is `(succeeded, safe_errors)` from the latest completed process-local attempt.
 | Unowned | Cached read wins `try_lock_owned` | Inspecting; other readers never wait for the coordinator |
 | Any owned state | Another cached read | Read and serve its own stored snapshot; no second dispatch |
 | Inspecting | Storage read failed | Return 500/UNAVAILABLE with safe warning; no provider dispatch |
-| Inspecting | Stopping, no viewers, or persisted snapshot age below 10s | Serve stored response, release guard; pending generation survives |
+| Inspecting | Stopping, (no viewers and `!background_refresh`), or persisted snapshot age below 10s | Serve stored response, release guard; pending generation survives |
 | Inspecting | Coordinator gate refuses plan | Serve stored response, release guard |
 | Inspecting | Coordinator accepts plan | Planned → Dispatched; move guard and state into independent Tokio task, return cached data immediately |
-| Dispatched | Stop flag or zero viewers on final admission recheck | Release guard without I/O or report completion; already-recorded attempt gate remains |
-| Dispatched | Still admitted | Concurrent selected-provider I/O, then Persisting |
-| Persisting | Atomic store success or error | Reporting; complete cooldown bookkeeping using every typed provider failure |
+| Dispatched | Stop flag or (zero viewers and `!background_refresh`) on final admission recheck | Release guard without I/O or report completion; already-recorded attempt gate remains |
+| Dispatched | Still admitted | Concurrent selected-provider I/O (on empty DB, first valid quote commits incrementally while slow providers finish in the same batch), then Persisting |
+| Persisting | Atomic SQLite store + in-memory cache update (or error) | Reporting; complete cooldown bookkeeping using every typed provider failure |
 | Reporting | Publish latest completed report | Unowned; release guard only after report update |
 
 Invariants: at most one price job spans I/O, merging, persistence and report
@@ -424,44 +424,49 @@ verify immediate expiry and eventual recovery with one request per worker.
 ## 12. Server news cache
 
 Implementation: [`news.rs`](../src/news.rs).
-States are `(xml absent|present, checked_at absent|recent|expired,
+States are `(items absent|present, checked_at absent|recent|expired,
 stale flag, refreshing flag)`; useful names are `Cold`, `RefreshingCold`,
 `Fresh`, `RefreshingRetained`, `FailedCold`, `FailedRetained`.
 
 | From | Event / guard | To / effects |
 | --- | --- | --- |
-| Cold / Expired | Reader, no refresh reserved | Reserve refreshing under mutex; spawn one independent fetch; return immediately |
-| RefreshingCold / RefreshingRetained | Concurrent reader | No second fetch; 503 if no XML, otherwise 200; `Retry-After: 2` |
-| Refreshing | Valid bounded feed returned before 12s | Fresh; replace XML, clear stale, record monotonic completion, clear refreshing |
-| Refreshing | HTTP/transfer/UTF-8/feed-marker/size/deadline failure | FailedCold / FailedRetained; preserve old XML, mark stale, record completion, clear refreshing |
+| Cold / Expired | Reader or background pre-warm, no refresh reserved | Reserve refreshing under mutex; spawn one independent fetch; return immediately |
+| RefreshingCold / RefreshingRetained | Concurrent reader | No second fetch; 503 if no items (`Retry-After: 1`), otherwise 200 |
+| Refreshing | Valid bounded RSS feed parsed into ≥1 safe HTTP(S) item before 12s | Fresh; replace `Arc<Vec<NewsItem>>` (up to 30 deduplicated items), clear stale, record monotonic completion, clear refreshing |
+| Refreshing | HTTP/transfer/UTF-8/XML-parse/empty-items/size/deadline failure | FailedCold / FailedRetained; preserve old items, mark stale, record completion, clear refreshing |
 | Fresh / Failed state | Reader less than 300s after completion | Return cached outcome; no retry |
 | Fresh / Failed state | Reader at least 300s after completion | Expired → reserve refresh |
 
 Invariants: the mutex is never held across network I/O; one refresh survives
 client cancellation; both failures and successes start a 300s completion-based
-gate. Feed transfer is bounded to 2MiB. Server validation checks RSS/channel
-markers, not full XML correctness or useful headlines: browser parsing remains
-an independent acceptance step. Returned `stale` includes expiration and can
-be true while refreshing retained data. News does not activate price providers.
+gate. Feed transfer is bounded to 2MiB. Server parsing extracts at most 30
+deduplicated `http`/`https` items into compact JSON so browsers never download
+or DOM-parse raw RSS XML; fresh `200 OK` responses emit
+`Cloudflare-CDN-Cache-Control: public, max-age=60, stale-while-revalidate=240`.
+Returned `stale` includes expiration and can be true while refreshing retained
+data. News does not activate price providers.
 
-Evidence: cache/failure serving, held cold/expired concurrent reads, exact
-failure-backoff recovery and refresh-deadline tests in `news.rs`.
+Evidence: cache/failure serving, held cold/expired concurrent reads, RSS XML
+parser unit tests, exact failure-backoff recovery and refresh-deadline tests in
+`news.rs`.
 
 ## 13. Browser news acquisition and retries
 
 Implementation: second closure in `dashboard.js`.
 States: `Stopped`, `Waiting(next_check)`, `InFlight(owner_generation)`,
-`Parsing`, with orthogonal `previous XML absent|present`.
+`Staging`, with orthogonal `previous feed key absent|present` (may be hydrated
+from SSR `<script id="initial-state">` on initial load, skipping an immediate
+redundant `GET /api/news` while fresh).
 
 | From | Event / guard | To / effects |
 | --- | --- | --- |
-| Stopped | Visible start | Increment generation; fetch only if no unsettled request and monotonic deadline reached; otherwise wait remaining delay |
+| Stopped | Visible start | Increment generation; fetch only if no unsettled request and monotonic deadline reached (SSR fresh headlines set the initial 300s deadline); otherwise wait remaining delay |
 | Waiting | Timer due and visible/current | InFlight; own controller with 15s header+body deadline |
-| InFlight | HTTP success | Parse JSON and RSS XML; reject parser errors, missing XML, or no safe useful headlines |
-| Parsing | New accepted XML | Replace up to 30 deduplicated HTTP(S) links as text; retain previous headlines on failure |
-| InFlight / Parsing | Success with `refreshing` | Schedule next check after 2s |
-| InFlight / Parsing | Positive numeric Retry-After on 429/503/OK | Retry in clamped 1–30s unless refreshing overrides to 2s |
-| InFlight / Parsing | Ordinary success or failure without short hint | Cancel remaining transport; retry after 300s; failure preserves prior headlines |
+| InFlight | HTTP success | Parse JSON `items` array; reject missing/non-array items or zero safe HTTP(S) headlines |
+| Staging | New accepted items | Replace up to 30 deduplicated HTTP(S) links as text; retain previous headlines on failure |
+| InFlight / Staging | Success with `refreshing` | Schedule next check after 2s |
+| InFlight / Staging | Positive numeric Retry-After on 429/503/OK | Retry in clamped 1–30s unless refreshing overrides to 2s |
+| InFlight / Staging | Ordinary success or failure without short hint | Cancel remaining transport; retry after 300s; failure preserves prior headlines |
 | Any running state | Hide/pagehide | Stopped; clear timer/deadline, abort, retain request ownership until settlement |
 | Old request | Settles after stop/restart | Cannot publish or replace retry deadline; schedule current generation against remaining monotonic delay |
 
@@ -716,30 +721,30 @@ server-generated contradictory price report.
 
 ## 22. RSS content acceptance and DOM publication
 
-Implementation: `refreshFeed`, `lastFeedXml`, staged `DocumentFragment` in
-`dashboard.js`; independent of server marker validation and retry scheduling.
+Implementation: `refreshFeed`, `lastFeedKey`, staged `DocumentFragment` in
+`dashboard.js`; validates server-parsed `items` independently of server parsing
+and retry scheduling.
 
-States: `NoAcceptedFeed`, `Accepted(previous_xml)`, `Candidate`, `Parsed`,
-`Staged`, `Published`, `Rejected`.
+States: `NoAcceptedFeed`, `Accepted(previous_key)`, `Candidate`, `Staged`,
+`Published`, `Rejected`.
 
 | From | Event / guard | To / effects |
 | --- | --- | --- |
-| Any accepted-feed state | Current response has no string XML | Rejected; preserve prior DOM/XML, publish recoverable feed status |
-| Accepted | XML identical to last accepted value | Retain DOM and scroll position; update current cache/refresh status only |
-| Any accepted-feed state | Different string XML | Candidate; parse detached XML, not HTML |
-| Candidate | Parser error | Rejected; accepted XML/DOM remain unchanged |
-| Parsed | Iterate channel items | Stage at most 30 unique HTTP(S) links with nonempty titles as text; skip invalid/unsafe/duplicate links |
-| Parsed / Staged | No usable headline | Rejected; never replace previous headlines with an empty invalid candidate |
-| Staged | At least one usable headline | Published; replace children once, reset scroll/dwell, then record accepted XML |
+| Any accepted-feed state | Current response has no `items` array | Rejected; preserve prior DOM/key, publish recoverable feed status |
+| Accepted | Serialized `items` key identical to last accepted value | Retain DOM and scroll position; update current cache/refresh status only |
+| Any accepted-feed state | Different `items` array | Candidate; iterate items, staging at most 30 unique HTTP(S) links with nonempty titles as text; skip invalid/unsafe/duplicate links |
+| Candidate / Staged | No usable headline | Rejected; never replace previous headlines with an empty invalid candidate |
+| Staged | At least one usable headline | Published; replace children once, reset scroll/dwell, then record accepted key |
 | Rejected | Later usable current response | Published; recover independently of price/presence workers |
 
-Invariants: failed XML or link validation cannot advance `lastFeedXml` or erase
-accepted headlines. Same-XML optimization applies only after successful
-publication. Parsing/staging/publication are synchronous after the current-owner
-check, so visibility events cannot interleave halfway through DOM replacement.
-The server's bounded marker check is not proof that XML is well formed or has
-usable headlines; browser rejection remains necessary. Pause affects movement,
-not acceptance. Retry delays and hidden periods belong to 13, not this cache.
+Invariants: invalid payloads or link validation failures cannot advance
+`lastFeedKey` or erase accepted headlines. Same-key optimization applies only
+after successful publication (and after SSR hydration of initial headlines).
+Staging/publication are synchronous after the current-owner check, so visibility
+events cannot interleave halfway through DOM replacement. Browser URL-scheme
+validation (`http:`/`https:` only) remains defense-in-depth alongside server
+parsing. Pause affects movement, not acceptance. Retry delays and hidden periods
+belong to 13, not this cache.
 
 Evidence: safe-link/text rendering, retained-headline failure/recovery, old
 header/body completion, refresh-status and pause/motion tests. No additional

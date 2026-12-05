@@ -57,9 +57,13 @@ arguments have bounds. Cold starts apply only to healthy and burst cases.
 ## Workload and accounting
 
 Each synthetic viewer starts a news loop alongside one initial presence POST
-with `include_price: true`. The next presence request waits five seconds after
-completion, using the dashboard's three-second deadline. The first price GET
-waits one second if the bundled price is refreshing, five seconds otherwise, or
+with `include_price: true`. Successful presence requests wait five seconds after
+completion, using the dashboard's three-second deadline; failed presence or
+price requests apply bounded `1–5 s` jitter (`bitcoin_price_tracker-p6w`, seeded
+deterministically in the harness) so synchronized burst failures desynchronize
+within one retry cycle. The first price GET polls adaptively (`250 → 500 → 1000 ms`)
+when no sources are yet populated and the bundled price is refreshing, waits one
+second when refreshing with partial sources, waits five seconds otherwise, or
 runs immediately when no bundled price arrived. Subsequent independent price
 GETs wait five seconds after completion and use an eight-second deadline.
 News uses its 15-second deadline, the dashboard's bounded `Retry-After` handling,
@@ -212,3 +216,30 @@ tested successful admission pattern, not a general minimum ramp requirement.
 Follow-up `bitcoin_price_tracker-p6w` tracks burst recovery; longer endurance,
 equivalent container constraints, and edge/NAT fairness remain separate from
 these local measurements.
+
+## Follow-up verification: 2026-12-05 (in-memory read cache and burst retry jitter)
+
+After landing the in-memory `StoredPriceState` read cache (`bitcoin_price_tracker-15j`),
+server-side RSS parsing (`bitcoin_price_tracker-dex`), incremental cold-start
+commits (`bitcoin_price_tracker-5s5`), SSR + immutable assets
+(`bitcoin_price_tracker-0jq` / `bitcoin_price_tracker-f14`), and bounded `1–5 s`
+failure-retry jitter (`bitcoin_price_tracker-p6w`), local 30-second steady runs
+at 1,000 viewers (with mock upstreams isolated onto a dedicated event-loop thread
+so `t=0` generator burst saturation cannot skew dispatch timestamps) measured:
+
+| Scenario (1,000 viewers, 30s steady) | Unique admitted | Max active | Steady price 200 / attempts | Busy 503s | Price p50 / p99, ms | Health remote p99, ms | App max threads | App CPU, % of one core |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Healthy, 20s ramp | 1,000 | 1,000 | 6,000 / 6,000 | 0 | 1.17 / 2.42 | 3.81 | 20 | 5.63 |
+| Simultaneous warm burst | 1,000 | 1,000 | 5,996 / 6,000 | 0 | 0.63 / 39.01 | 1.08 | 19 | 6.20 |
+| Simultaneous cold burst | 1,000 | 1,000 | 5,989 / 6,039 | 0 | 0.67 / 31.88 | 1.20 | 20 | 6.62 |
+| Slow/failing providers, 20s ramp | 1,000 | 1,000 | 5,996 / 5,996 | 0 | 1.23 / 2.83 | 1.79 | 20 | 5.83 |
+| Stalled RSS, 20s ramp | 1,000 | 1,000 | 5,998 / 5,998 | 0 | 1.27 / 4.20 | 1.65 | 20 | 6.70 |
+
+All five scenarios completed with zero upstream cadence violations. Compared to
+pre-optimization 30-second burst baselines on the same host (warm burst: 777
+admitted / 588 max active, 181 busy 503s, 75.8% steady price failures, 105.3 ms
+p50 / 156.4 ms p99, 84 threads; cold burst: 652 admitted / 524 max active, 221
+busy 503s, 89.3 ms p50 / 152.8 ms p99, 86 threads), steady burst recovery now
+reaches 100% viewer admission with zero busy `503` responses, >99% steady price
+success, and ~1.1–1.2 ms remote `/health` p99. Longer endurance and container
+CPU/memory cgroup repeats remain separate from these local runs.

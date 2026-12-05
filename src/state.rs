@@ -1,5 +1,8 @@
 use reqwest::Client;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{Arc, RwLock},
+};
 use tokio::sync::Mutex;
 
 use crate::{
@@ -7,6 +10,7 @@ use crate::{
     limits::RequestLimits,
     presence::Presence,
     refresh::PriceRefresh,
+    storage::{StoredPriceState, load_price_state},
     util::{Clock, SystemClock},
 };
 
@@ -21,6 +25,7 @@ pub(crate) struct AppState {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) presence: Arc<Presence>,
     pub(crate) refresh: Arc<PriceRefresh>,
+    pub(crate) price_cache: Arc<RwLock<Option<Arc<StoredPriceState>>>>,
 }
 
 impl AppState {
@@ -56,6 +61,51 @@ impl AppState {
             clock,
             presence: Arc::new(Presence::default()),
             refresh: Arc::new(PriceRefresh::default()),
+            price_cache: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub(crate) fn cached_price_state(&self) -> Option<Arc<StoredPriceState>> {
+        self.price_cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_cached_price_state(&self, state: StoredPriceState) {
+        *self
+            .price_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(state));
+    }
+
+    pub(crate) fn set_cached_price_state_if_empty(
+        &self,
+        state: StoredPriceState,
+    ) -> Arc<StoredPriceState> {
+        let mut slot = self
+            .price_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = slot.as_ref() {
+            return existing.clone();
+        }
+        let arc = Arc::new(state);
+        *slot = Some(arc.clone());
+        arc
+    }
+
+    pub(crate) async fn warm_price_cache(&self) -> Result<(), String> {
+        let loaded = load_price_state(self.db_path.clone()).await?;
+        self.set_cached_price_state(loaded);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_price_cache(&self) {
+        *self
+            .price_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 }

@@ -105,6 +105,7 @@ the offending variable name.
 | `REQUEST_CONCURRENCY` | `64` | `1`–`1024` per request group |
 | `MAX_CONNECTIONS` | `128` | `1`–`4096` remote TCP connections (plus `min(MAX_CONNECTIONS, 4)` loopback slots) |
 | `SHUTDOWN_SECONDS` | `25` | `1`–`120` |
+| `BACKGROUND_REFRESH` | `true` | `true`/`1` or `false`/`0` (startup pre-warm + periodic 10s price / 5m RSS refresh independent of viewer presence) |
 | `RUST_LOG` | `bitcoin_price_tracker=info` locally; `info` in image | `tracing-subscriber` env filter |
 
 ### Request budgets and connection bounds
@@ -136,15 +137,30 @@ the offending variable name.
 
 ## Asset caching and reverse proxies
 
-- `/` (`index.html`), `/assets/dashboard.css`, and `/assets/dashboard.js` return
-  `Cache-Control: no-cache` so deployments never mix UI versions.
-- Embedded CSS and JS include content-derived weak ETags (`W/"..."`); matching
-  `If-None-Match` requests return `304 Not Modified`.
-- `/api/*` and `/health` return `Cache-Control: no-store`.
-- Configure your reverse proxy/CDN to honor origin `Cache-Control` and
-  revalidation headers. Immutable content-hashed asset URLs remain deferred in
-  Beads issue `bitcoin_price_tracker-f14`; current query-version URLs must
-  continue to revalidate.
+- Embedded CSS and JS are served at content-hashed URLs
+  (`/assets/dashboard.<sha256-16>.css` and `/assets/dashboard.<sha256-16>.js`,
+  `bitcoin_price_tracker-f14`) with `Cache-Control: public, max-age=31536000, immutable`
+  and matching weak ETags. Unknown or mismatched hashes return `404 Not Found`
+  with `Cache-Control: no-store` so a stale hash can never serve mismatched bytes.
+- Legacy unhashed routes (`/assets/dashboard.css`, `/assets/dashboard.js`, with
+  or without query parameters) remain available for compatibility with
+  `Cache-Control: no-cache` and weak ETag `304` revalidation.
+- `GET /` references the current build's content-hashed asset URLs and sends
+  `Link: rel=preload` headers (for Cloudflare `103 Early Hints`) while keeping
+  strict CSP (`script-src 'self'; style-src 'self'`).
+- **Rollout and rollback retention (single-instance deployment):** Because `GET /`
+  never caches long-term in browsers and pods drain in-flight requests for
+  `SHUTDOWN_SECONDS` (default 25s, Kubernetes `terminationGracePeriodSeconds: 35`),
+  clients fetch the matching hashed assets within milliseconds of loading HTML.
+  Behind Cloudflare (`bitcoin.gaddy.it`), edge caching of immutable `/assets/*`
+  retains previous-release hashed bundles across container restarts and rollbacks.
+- `GET /` (server-rendered initial price and headlines), `/api/*`, and `/health`
+  return `Cache-Control: no-store` to browsers. Fresh `LIVE` (non-refreshing)
+  `GET /` and `GET /api/price` responses also emit
+  `Cloudflare-CDN-Cache-Control: public, max-age=2, stale-while-revalidate=5`,
+  and fresh `GET /api/news` responses emit
+  `Cloudflare-CDN-Cache-Control: public, max-age=60, stale-while-revalidate=240`
+  for optional Cloudflare Cache Rules.
 
 ## Logging and clock synchronization
 

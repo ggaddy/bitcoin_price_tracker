@@ -244,6 +244,7 @@ async fn tracker_shutdown_drains_a_background_refresh_after_its_http_response_fi
     let mut app = TestApp::new().await;
     app.configure(RuntimeConfig {
         shutdown_seconds: 10,
+        background_refresh: false,
         ..Default::default()
     });
     app.presence(true).await;
@@ -478,7 +479,7 @@ async fn security_headers_cover_assets_errors_and_overload() {
         assert_eq!(headers["x-content-type-options"], "nosniff");
         assert_eq!(
             headers["cache-control"],
-            if path.starts_with("/api/") {
+            if path == "/" || path.starts_with("/api/") {
                 "no-store"
             } else {
                 "no-cache"
@@ -734,4 +735,248 @@ async fn connection_lifetime_bounds_a_stalled_handler_and_frees_its_slot() {
     );
     stop.send(()).unwrap();
     assert!(server.await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn background_refresh_prewarms_prices_and_news_with_zero_viewers() {
+    use axum::{Router, routing::get};
+
+    let rss_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rss_addr = rss_listener.local_addr().unwrap();
+    let rss_server = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/news",
+            get(|| async {
+                "<rss><channel><item><title>Prewarmed Headline</title><link>https://news.bitcoin.com/prewarm/</link></item></channel></rss>"
+            }),
+        );
+        axum::serve(rss_listener, app).await.unwrap();
+    });
+
+    let mut app = TestApp::new().await;
+    let endpoints = crate::config::UpstreamEndpoints {
+        coingecko: app.state.endpoints.coingecko.clone(),
+        coinbase: app.state.endpoints.coinbase.clone(),
+        kraken: app.state.endpoints.kraken.clone(),
+        gemini: app.state.endpoints.gemini.clone(),
+        news: format!("http://{rss_addr}/news"),
+    };
+    app.state.endpoints = std::sync::Arc::new(endpoints);
+    app.configure(RuntimeConfig {
+        shutdown_seconds: 5,
+        background_refresh: true,
+        ..Default::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop_send, stop_receive) = oneshot::channel();
+    let server = tokio::spawn(crate::lifecycle::serve_tracker_until(
+        listener,
+        app.state.clone(),
+        async {
+            stop_receive.await.unwrap();
+        },
+    ));
+
+    // Zero viewers have registered, yet startup pre-warm should populate both price and news caches.
+    let client = reqwest::Client::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let price_res = client
+            .get(format!("http://{address}/api/price"))
+            .send()
+            .await
+            .unwrap();
+        let news_res = client
+            .get(format!("http://{address}/api/news"))
+            .send()
+            .await
+            .unwrap();
+        let price_status = price_res.status();
+        let price_body: serde_json::Value = price_res.json().await.unwrap();
+        let news_status = news_res.status();
+        let news_body: serde_json::Value = news_res.json().await.unwrap();
+        if price_status == StatusCode::OK
+            && news_status == StatusCode::OK
+            && price_body["status"] == "LIVE"
+            && price_body["active_viewers"] == 0
+            && news_body["items"][0]["title"] == "Prewarmed Headline"
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "background pre-warm did not populate live prices and news: price=({price_status}, {price_body}) news=({news_status}, {news_body})",
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    stop_send.send(()).unwrap();
+    assert_eq!(server.await.unwrap(), Ok(()));
+    rss_server.abort();
+}
+
+#[tokio::test]
+async fn content_hashed_assets_are_immutable_and_reject_mismatched_hashes() {
+    use crate::ui::{dashboard_css_path, dashboard_js_path};
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let app = TestApp::new().await;
+    let router = crate::handlers::router(app.state.clone());
+    let css_path = dashboard_css_path();
+    let js_path = dashboard_js_path();
+
+    // GET / embeds the exact content-hashed asset URLs and Link preload hints.
+    let index = router
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(index.status(), StatusCode::OK);
+    let link = index.headers()["link"].to_str().unwrap();
+    assert!(link.contains(css_path) && link.contains(js_path));
+    let html = String::from_utf8(
+        axum::body::to_bytes(index.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains(css_path) && html.contains(js_path));
+
+    // Exact hashed URLs serve immutable cache lifetimes, matching ETags, and security headers.
+    for (path, expected_type) in [
+        (css_path, "text/css; charset=utf-8"),
+        (js_path, "text/javascript; charset=utf-8"),
+    ] {
+        let res = router
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["content-type"], expected_type);
+        assert_eq!(
+            res.headers()["cache-control"],
+            "public, max-age=31536000, immutable"
+        );
+        assert!(res.headers().contains_key("content-security-policy"));
+        let etag = res.headers()["etag"].to_str().unwrap().to_string();
+
+        let not_modified = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("if-none-match", etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            not_modified.headers()["cache-control"],
+            "public, max-age=31536000, immutable"
+        );
+    }
+
+    // Mismatched or unknown hashes must return 404 with no-store and never serve current bytes.
+    let wrong_ext = css_path.replace(".css", ".js");
+    for bad in [
+        "/assets/dashboard.0000000000000000.css",
+        "/assets/dashboard.0000000000000000.js",
+        wrong_ext.as_str(),
+        "/assets/unknown.css",
+    ] {
+        let res = router
+            .clone()
+            .oneshot(Request::builder().uri(bad).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "bad path: {bad}");
+        assert_eq!(res.headers()["cache-control"], "no-store");
+        let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+        assert!(body.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn index_ssr_renders_cached_price_and_news_safely_with_cf_headers() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let app = TestApp::new().await;
+    app.presence(true).await;
+    let (price_status, _) = app.refresh_and_price().await;
+    assert_eq!(price_status, StatusCode::OK);
+
+    let router = crate::handlers::router(app.state.clone());
+    // Seed live news via a local RSS route isn't required to test SSR price + CF headers;
+    // verify price SSR, strict CSP, no-store browser cache, and Cloudflare-CDN-Cache-Control.
+    let res = router
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["cache-control"], "no-store");
+    assert_eq!(
+        res.headers()["cloudflare-cdn-cache-control"],
+        "public, max-age=2, stale-while-revalidate=5"
+    );
+    let csp = res.headers()["content-security-policy"].to_str().unwrap();
+    assert!(csp.contains("script-src 'self'"));
+    assert!(csp.contains("style-src 'self'"));
+    assert!(!csp.contains("unsafe-inline"));
+
+    let html = String::from_utf8(
+        axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        html.contains("$100\u{2009}150.00"),
+        "SSR hero price missing"
+    );
+    assert!(html.contains(">LIVE</span>"), "SSR LIVE badge missing");
+    assert!(html.contains("CoinGecko"), "SSR market quote cards missing");
+    assert!(html.contains(r#"id="initial-state" type="application/json""#));
+
+    // GET /api/price also emits Cloudflare-CDN-Cache-Control when LIVE and not refreshing.
+    let api_price = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/price")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(api_price.status(), StatusCode::OK);
+    assert_eq!(api_price.headers()["cache-control"], "no-store");
+    assert_eq!(
+        api_price.headers()["cloudflare-cdn-cache-control"],
+        "public, max-age=2, stale-while-revalidate=5"
+    );
+
+    // Verify script breakout escaping in render_index_html directly.
+    let nasty_news = crate::news::FeedResponse {
+        items: Some(std::sync::Arc::new(vec![crate::news::NewsItem {
+            title: "BTC </script><img src=x onerror=alert(1)>".into(),
+            link: "https://news.bitcoin.com/ssr/".into(),
+            pub_date: None,
+        }])),
+        stale: false,
+        refreshing: false,
+    };
+    let ssr_with_news = crate::ui::render_index_html(None, Some(&nasty_news));
+    assert!(!ssr_with_news.contains("<img src=x"));
+    assert!(ssr_with_news.contains("&lt;img src=x onerror=alert(1)&gt;"));
+    assert!(!ssr_with_news.contains("BTC </script>"));
+    assert!(ssr_with_news.contains(r"BTC \u003c/script\u003e"));
 }

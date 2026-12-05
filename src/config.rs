@@ -62,6 +62,7 @@ pub(crate) struct RuntimeConfig {
     pub(crate) concurrency: usize,
     pub(crate) max_connections: usize,
     pub(crate) shutdown_seconds: u64,
+    pub(crate) background_refresh: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -73,6 +74,7 @@ impl Default for RuntimeConfig {
             concurrency: 64,
             max_connections: 128,
             shutdown_seconds: 25,
+            background_refresh: true,
         }
     }
 }
@@ -108,6 +110,14 @@ impl RuntimeConfig {
                         .to_string()
                 })
         })?;
+        let background_refresh = get("BACKGROUND_REFRESH").map_or(
+            Ok(defaults.background_refresh),
+            |value| match value.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" => Ok(true),
+                "0" | "false" => Ok(false),
+                _ => Err("BACKGROUND_REFRESH must be true, false, 1, or 0".to_string()),
+            },
+        )?;
         Ok(Self {
             bind_address,
             max_viewers: positive(&get, "MAX_VIEWERS", defaults.max_viewers, 100_000)?,
@@ -125,6 +135,7 @@ impl RuntimeConfig {
                 defaults.shutdown_seconds as usize,
                 120,
             )? as u64,
+            background_refresh,
         })
     }
 }

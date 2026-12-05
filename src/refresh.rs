@@ -54,11 +54,17 @@ impl PriceRefresh {
 }
 
 pub(crate) async fn cached_prices(state: &AppState) -> (StatusCode, PriceResponse) {
-    // Reserve refresh ownership before inspecting SQLite so concurrent readers
-    // cannot dispatch overlapping attempts. Readers never wait for ownership
-    // or for provider network requests; storage owns merging each result.
+    // Reserve refresh ownership before inspecting stored state so concurrent readers
+    // cannot dispatch overlapping attempts. Readers serve from the in-process cache
+    // synced on SQLite commit and never wait for ownership, provider I/O, or blocking
+    // SQLite reads; storage owns merging each result.
     let owner = state.refresh.coordinator.clone().try_lock_owned().ok();
-    let stored_snapshot = load_price_state(state.db_path.clone()).await;
+    let stored_snapshot = match state.cached_price_state() {
+        Some(cached) => Ok(cached),
+        None => load_price_state(state.db_path.clone())
+            .await
+            .map(|loaded| state.set_cached_price_state_if_empty(loaded)),
+    };
     let active_viewers = active_viewer_count(state).await;
     let response_now = state.clock.now_unix();
     let (stored, read_failed) = match stored_snapshot {
@@ -66,10 +72,10 @@ pub(crate) async fn cached_prices(state: &AppState) -> (StatusCode, PriceRespons
         Err(error) => {
             warn!(error = %error, "failed to load SQLite price state");
             (
-                StoredPriceState {
+                Arc::new(StoredPriceState {
                     snapshot: None,
                     provider_health: Vec::new(),
-                },
+                }),
                 true,
             )
         }
@@ -140,14 +146,14 @@ pub(crate) async fn cached_prices(state: &AppState) -> (StatusCode, PriceRespons
         refresh_skipped_reason = Some("Refresh skipped: another refresh is in progress.".into());
     }
     let had_snapshot = stored.snapshot.is_some();
-    let (quotes, mut warnings) = stored.snapshot.map_or_else(
+    let (quotes, mut warnings) = stored.snapshot.as_ref().map_or_else(
         || {
             (
                 Vec::new(),
                 vec!["No stored BTC price snapshot is available yet.".to_string()],
             )
         },
-        |snapshot| (snapshot.sources, snapshot.warnings),
+        |snapshot| (snapshot.sources.clone(), snapshot.warnings.clone()),
     );
     let mut evaluated = evaluate_quotes(quotes, &stored.provider_health, response_now);
     if !report.errors.is_empty() && evaluated.status == PriceStatus::Live {
@@ -180,7 +186,7 @@ pub(crate) async fn cached_prices(state: &AppState) -> (StatusCode, PriceRespons
             symbol: "BTC",
             currency: "USD",
             sources: evaluated.sources,
-            provider_health: stored.provider_health,
+            provider_health: stored.provider_health.clone(),
             average_price: evaluated.average_price,
             spread: evaluated.spread,
             status: evaluated.status,
@@ -198,6 +204,120 @@ pub(crate) async fn cached_prices(state: &AppState) -> (StatusCode, PriceRespons
             refresh_skipped_reason,
         },
     )
+}
+
+pub(crate) async fn read_cached_price_snapshot(state: &AppState) -> Option<PriceResponse> {
+    let stored = state.cached_price_state()?;
+    let snapshot = stored.snapshot.as_ref()?;
+    let response_now = state.clock.now_unix();
+    let active_viewers = active_viewer_count(state).await;
+    let report = state.refresh.report.lock().await.clone();
+    let refreshing = state.refresh.coordinator.try_lock().is_err();
+    let fetched_at_unix = snapshot.fetched_at_unix;
+    let fetched_age_seconds = snapshot_age_seconds(snapshot, response_now);
+    let mut evaluated = evaluate_quotes(
+        snapshot.sources.clone(),
+        &stored.provider_health,
+        response_now,
+    );
+    if !report.errors.is_empty() && evaluated.status == PriceStatus::Live {
+        evaluated.status = PriceStatus::Degraded;
+    }
+    let mut warnings = snapshot.warnings.clone();
+    warnings.splice(
+        0..0,
+        report
+            .errors
+            .into_iter()
+            .map(|error| format!("Refresh failed; serving latest SQLite snapshot: {error}")),
+    );
+    Some(PriceResponse {
+        symbol: "BTC",
+        currency: "USD",
+        sources: evaluated.sources,
+        provider_health: stored.provider_health.clone(),
+        average_price: evaluated.average_price,
+        spread: evaluated.spread,
+        status: evaluated.status,
+        coverage: evaluated.coverage,
+        source_max_age_seconds: SOURCE_MAX_AGE_SECONDS,
+        evaluated_at_unix: response_now,
+        fetched_at_unix,
+        fetched_age_seconds,
+        warnings,
+        refresh_succeeded: report.succeeded,
+        refreshing,
+        stale: evaluated.status != PriceStatus::Live,
+        active_viewers,
+        refresh_skipped_reason: None,
+    })
+}
+
+pub(crate) async fn trigger_background_refresh(state: &AppState) {
+    if state.refresh.is_stopping() {
+        return;
+    }
+    let mut coordinator = state.refresh.coordinator.clone().lock_owned().await;
+    if state.refresh.is_stopping() {
+        return;
+    }
+    let stored = match state.cached_price_state() {
+        Some(cached) => cached,
+        None => match load_price_state(state.db_path.clone()).await {
+            Ok(loaded) => state.set_cached_price_state_if_empty(loaded),
+            Err(error) => {
+                warn!(error = %error, "background refresh skipped: failed to load SQLite state");
+                return;
+            }
+        },
+    };
+    let now_unix = state.clock.now_unix();
+    let fetched_age_seconds = stored
+        .snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot_age_seconds(snapshot, now_unix));
+    if let Some(age) = fetched_age_seconds
+        && age < REFRESH_INTERVAL_SECONDS
+    {
+        return;
+    }
+    // Use generation >= 1 so startup pre-warm runs a full 4-provider batch once
+    // on an empty database, then rotates one provider every 10s even with 0 viewers.
+    let generation = state.presence.generation().max(1);
+    let Ok(plan) = coordinator.begin(state.clock.now_monotonic(), generation) else {
+        return;
+    };
+    let state = state.clone();
+    tokio::spawn(async move {
+        if state.refresh.is_stopping() {
+            return;
+        }
+        let outcome = refresh_snapshot(&state, &plan.sources).await;
+        coordinator.complete(
+            &plan,
+            &outcome.failures,
+            state.clock.now_monotonic(),
+            state.clock.now_unix(),
+        );
+        for error in &outcome.failures {
+            warn!(error = ?error, "provider refresh failed");
+        }
+        let mut report = PriceRefreshReport::default();
+        match outcome.stored {
+            Ok(saved) => report.succeeded = saved,
+            Err(error) => {
+                warn!(error = ?error, "price refresh failed");
+                report.errors.push(error.to_string());
+            }
+        }
+        if !report.succeeded {
+            report
+                .errors
+                .extend(outcome.failures.iter().map(ToString::to_string));
+        }
+        *state.refresh.report.lock().await = report;
+        drop(coordinator);
+    });
 }
 
 fn snapshot_age_seconds(snapshot: &SnapshotRecord, now: i64) -> Option<i64> {

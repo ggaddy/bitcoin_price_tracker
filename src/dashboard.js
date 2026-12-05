@@ -10,6 +10,11 @@
   };
   let sessionId, running = false, generation = 0, ageTimer = null;
   let lastData = null, receivedAt = 0, ageStartedAt = 0, priceError = "", presenceError = "";
+  let coldRetries = 0;
+  const COLD_RETRY_DELAYS = [250, 500, 1000];
+  const nextColdDelay = () => COLD_RETRY_DELAYS[Math.min(coldRetries++, COLD_RETRY_DELAYS.length - 1)];
+  // Desynchronize retries after overload/transport failures across a bounded 1-5s window.
+  const retryJitterMs = () => 1000 + Math.floor(Math.random() * 4000);
   let nextPriceRequest = 0, appliedPriceRequest = 0;
   let inactiveController = null;
 
@@ -170,6 +175,7 @@
       receivedAt = performance.now();
       ageStartedAt = requestedAt;
       priceError = "";
+      if (data.sources.length > 0) coldRetries = 0;
     }
   }
 
@@ -186,6 +192,7 @@
     worker.controller = controller;
     const deadline = setTimeout(() => controller.abort(), worker.timeout);
     let startupPriceDelay = null;
+    let failed = false;
     try {
       const response = await fetch(kind === "price" ? "/api/price" : "/api/presence", kind === "price"
         ? { signal: controller.signal, cache: "no-store" }
@@ -202,7 +209,9 @@
             if (data.price) {
               try {
                 receivePrice(data.price, priceRequest, requestedAt);
-                startupPriceDelay = data.price.refreshing === true ? 1000 : 5000;
+                startupPriceDelay = data.price.refreshing === true
+                  ? (data.price.sources.length === 0 ? nextColdDelay() : 1000)
+                  : 5000;
               } catch {
                 if (priceRequest >= appliedPriceRequest) priceError = "Startup price unavailable. Retrying automatically.";
               }
@@ -218,6 +227,7 @@
         }
       }
     } catch {
+      failed = true;
       if (running && owner === generation) {
         if (kind === "presence") presenceError = "Viewer heartbeat unavailable. Retrying automatically.";
         else if (priceRequest >= appliedPriceRequest) priceError = "Price update unavailable; retained quotes may be out of date. Retrying automatically.";
@@ -232,7 +242,9 @@
       if (running) {
         render();
         const nextDelay = owner !== generation ? 0
-          : kind === "price" && !priceError && lastData?.refreshing === true && lastData.coverage.fresh_source_count === 0 ? 1000
+          : failed ? retryJitterMs()
+          : kind === "price" && !priceError && lastData?.refreshing === true && lastData.coverage.fresh_source_count === 0
+            ? (lastData.sources.length === 0 ? nextColdDelay() : 1000)
           : 5000;
         worker.timer = setTimeout(() => poll(kind), nextDelay);
       }
@@ -279,6 +291,7 @@
     document.documentElement.classList.add("page-hidden");
     if (!running) return;
     running = false;
+    coldRetries = 0;
     generation++;
     clearInterval(ageTimer);
     ageTimer = null;
@@ -291,6 +304,16 @@
     status("IDLE");
     el.note.textContent = "Tracking paused while this page is hidden. Quotes will be checked when you return.";
   }
+
+  try {
+    const bootEl = document.getElementById("initial-state");
+    if (bootEl?.textContent) {
+      const boot = JSON.parse(bootEl.textContent);
+      if (boot?.price) {
+        try { receivePrice(boot.price, 0, performance.now()); } catch { /* Wait for live fetch. */ }
+      }
+    }
+  } catch { /* Ignore malformed SSR state. */ }
 
   try {
     if (typeof fetch !== "function" || typeof AbortController !== "function") throw new Error("Bounded requests unavailable");
@@ -319,7 +342,7 @@
   const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
   let feedPaused = reducedMotion.matches;
   let feedHovered = false;
-  let lastFeedXml = null;
+  let lastFeedKey = null;
   let feedRunning = false;
   let feedGeneration = 0;
   let feedRequest = null;
@@ -363,6 +386,53 @@
     }
   }
 
+  function renderFeedItems(items) {
+    if (!Array.isArray(items)) return false;
+    const feedKey = JSON.stringify(items);
+    if (feedKey === lastFeedKey) return true;
+    const entries = document.createDocumentFragment();
+    const seen = new Set();
+    for (const item of items) {
+      const title = typeof item?.title === "string" ? item.title.trim() : "";
+      let url;
+      try { url = new URL(typeof item?.link === "string" ? item.link.trim() : ""); } catch { continue; }
+      if (!title || !["https:", "http:"].includes(url.protocol) || seen.has(url.href)) continue;
+      seen.add(url.href);
+      const li = document.createElement("li");
+      const link = document.createElement("a");
+      link.href = url.href;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = title;
+      li.append(link);
+      if (typeof item.pub_date === "string" && item.pub_date) {
+        const date = new Date(item.pub_date);
+        if (!Number.isNaN(date.getTime())) {
+          const time = document.createElement("time");
+          time.dateTime = date.toISOString();
+          time.textContent = date.toLocaleString();
+          li.append(time);
+        }
+      }
+      entries.append(li);
+      if (seen.size >= 30) break;
+    }
+    if (!seen.size) return false;
+    feedList.replaceChildren(entries);
+    feedWindow.scrollTop = 0;
+    feedBottomSince = null;
+    lastFeedKey = feedKey;
+    return true;
+  }
+
+  function applyFeedStatus(data) {
+    feedStatus.textContent = data.refreshing
+      ? "Bitcoin.com · Refreshing cached headlines"
+      : data.stale
+      ? "Bitcoin.com · Cached headlines — refresh temporarily unavailable"
+      : "Bitcoin.com · RSS · Updates every 5 minutes";
+  }
+
   async function refreshFeed() {
     if (!feedRunning || document.hidden || feedRequest) return;
     if (performance.now() < feedNextCheck) { scheduleFeed(); return; }
@@ -389,50 +459,12 @@
       if (!current()) return;
       if (request.controller.signal.aborted) throw new Error("RSS request timed out");
       if (data.refreshing) retryDelay = 2000;
-      if (typeof data.xml !== "string") throw new Error("Missing RSS");
-      if (data.xml !== lastFeedXml) {
-        const xml = new DOMParser().parseFromString(data.xml, "application/xml");
-        if (xml.querySelector("parsererror")) throw new Error("Invalid RSS");
-        const entries = document.createDocumentFragment();
-        const seen = new Set();
-        for (const item of xml.querySelectorAll("channel > item")) {
-          const title = item.querySelector("title")?.textContent.trim();
-          let url;
-          try { url = new URL(item.querySelector("link")?.textContent.trim()); } catch { continue; }
-          if (!title || !["https:", "http:"].includes(url.protocol) || seen.has(url.href)) continue;
-          seen.add(url.href);
-          const li = document.createElement("li");
-          const link = document.createElement("a");
-          link.href = url.href;
-          link.target = "_blank";
-          link.rel = "noopener noreferrer";
-          link.textContent = title;
-          li.append(link);
-          const date = new Date(item.querySelector("pubDate")?.textContent);
-          if (!Number.isNaN(date.getTime())) {
-            const time = document.createElement("time");
-            time.dateTime = date.toISOString();
-            time.textContent = date.toLocaleString();
-            li.append(time);
-          }
-          entries.append(li);
-          if (seen.size >= 30) break;
-        }
-        if (!seen.size) throw new Error("No headlines");
-        feedList.replaceChildren(entries);
-        feedWindow.scrollTop = 0;
-        feedBottomSince = null;
-        lastFeedXml = data.xml;
-      }
-      feedStatus.textContent = data.refreshing
-        ? "Bitcoin.com · Refreshing cached headlines"
-        : data.stale
-        ? "Bitcoin.com · Cached headlines — refresh temporarily unavailable"
-        : "Bitcoin.com · RSS · Updates every 5 minutes";
+      if (!renderFeedItems(data.items)) throw new Error("No headlines");
+      applyFeedStatus(data);
     } catch {
       if (!current()) return;
       const retry = retryDelay < 300000 ? "retrying shortly" : "retrying in 5 minutes";
-      feedStatus.textContent = lastFeedXml
+      feedStatus.textContent = lastFeedKey
         ? `Bitcoin.com · Showing previous headlines — ${retry}`
         : `Bitcoin news temporarily unavailable — ${retry}`;
     } finally {
@@ -463,6 +495,19 @@
     // Retain ownership until settlement so rapid restarts cannot overlap work.
     feedRequest?.controller?.abort();
   }
+
+  try {
+    const bootEl = document.getElementById("initial-state");
+    if (bootEl?.textContent) {
+      const boot = JSON.parse(bootEl.textContent);
+      if (boot?.news?.items && renderFeedItems(boot.news.items)) {
+        applyFeedStatus(boot.news);
+        if (!boot.news.stale && !boot.news.refreshing) {
+          feedNextCheck = performance.now() + 300000;
+        }
+      }
+    }
+  } catch { /* Fall back to /api/news fetch. */ }
 
   document.addEventListener("visibilitychange", () => document.hidden ? stopFeed() : startFeed());
   window.addEventListener("pagehide", stopFeed);

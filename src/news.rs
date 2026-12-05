@@ -1,5 +1,7 @@
 use std::{
+    collections::HashSet,
     future::Future,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -15,23 +17,247 @@ use crate::state::AppState;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const MAX_FEED_BYTES: usize = 2 * 1024 * 1024;
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(12);
+const MAX_HEADLINES: usize = 30;
+const CDN_CACHE_CONTROL_FRESH: &str = "public, max-age=60, stale-while-revalidate=240";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct NewsItem {
+    pub(crate) title: String,
+    pub(crate) link: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pub_date: Option<String>,
+}
 
 #[derive(Default)]
 pub(crate) struct FeedCache {
     checked_at: Option<Instant>,
-    xml: Option<String>,
+    items: Option<Arc<Vec<NewsItem>>>,
     stale: bool,
     refreshing: bool,
+}
+
+fn serialize_arc_items<S>(
+    items: &Option<Arc<Vec<NewsItem>>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match items {
+        Some(list) => serializer.serialize_some(list.as_slice()),
+        None => serializer.serialize_none(),
+    }
 }
 
 #[derive(Serialize)]
 pub(crate) struct FeedResponse {
-    xml: Option<String>,
-    stale: bool,
-    refreshing: bool,
+    #[serde(serialize_with = "serialize_arc_items")]
+    pub(crate) items: Option<Arc<Vec<NewsItem>>>,
+    pub(crate) stale: bool,
+    pub(crate) refreshing: bool,
 }
 
-async fn fetch_feed(client: &reqwest::Client, endpoint: &str) -> Result<String, String> {
+fn strip_xml_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let cdata = rest.find("<![CDATA[");
+        let comment = rest.find("<!--");
+        match (cdata, comment) {
+            (Some(c), Some(m)) if c < m => {
+                if let Some(end) = rest[c + 9..].find("]]>") {
+                    let after = c + 9 + end + 3;
+                    out.push_str(&rest[..after]);
+                    rest = &rest[after..];
+                } else {
+                    out.push_str(rest);
+                    break;
+                }
+            }
+            (_, Some(m)) => {
+                out.push_str(&rest[..m]);
+                if let Some(end) = rest[m + 4..].find("-->") {
+                    rest = &rest[m + 4 + end + 3..];
+                } else {
+                    break;
+                }
+            }
+            _ => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn decode_xml_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp + 1..];
+        if let Some(semi) = rest.find(';') {
+            let entity = &rest[..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &rest[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_element_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        if let Some(start) = rest.find("<![CDATA[") {
+            out.push_str(&decode_xml_entities(&rest[..start]));
+            let after_start = &rest[start + 9..];
+            if let Some(end) = after_start.find("]]>") {
+                out.push_str(&after_start[..end]);
+                rest = &after_start[end + 3..];
+            } else {
+                out.push_str(after_start);
+                break;
+            }
+        } else {
+            out.push_str(&decode_xml_entities(rest));
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn find_open_tag(haystack: &str, tag: &str) -> Option<(usize, usize)> {
+    let needle = format!("<{tag}");
+    let mut offset = 0;
+    while let Some(rel) = haystack[offset..].find(&needle) {
+        let start = offset + rel;
+        let after_name = start + needle.len();
+        let next_byte = haystack.as_bytes().get(after_name).copied();
+        if matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+            if let Some(close_rel) = haystack[after_name..].find('>') {
+                let end = after_name + close_rel + 1;
+                if haystack[after_name..end].trim_end().ends_with("/>") {
+                    offset = end;
+                    continue;
+                }
+                return Some((start, end));
+            }
+            return None;
+        }
+        offset = after_name;
+    }
+    None
+}
+
+fn extract_tag_inner<'a>(block: &'a str, tag: &str) -> Option<&'a str> {
+    let (_, content_start) = find_open_tag(block, tag)?;
+    let close_tag = format!("</{tag}>");
+    let rest = &block[content_start..];
+    // Skip past CDATA blocks so a literal closing tag inside CDATA cannot truncate.
+    let mut scan = 0;
+    while scan < rest.len() {
+        let next_cdata = rest[scan..].find("<![CDATA[").map(|i| scan + i);
+        let next_close = rest[scan..].find(&close_tag).map(|i| scan + i);
+        match (next_cdata, next_close) {
+            (Some(c), Some(k)) if c < k => {
+                let end = rest[c + 9..].find("]]>")?;
+                scan = c + 9 + end + 3;
+            }
+            (_, Some(k)) => return Some(&rest[..k]),
+            _ => return None,
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_rss_items(xml: &str) -> Result<Vec<NewsItem>, String> {
+    if !xml.contains("<rss") || !xml.contains("<channel") {
+        return Err("Upstream did not return an RSS feed".into());
+    }
+    let cleaned = strip_xml_comments(xml);
+    let (_, channel_start) = find_open_tag(&cleaned, "channel")
+        .ok_or_else(|| "Upstream did not return an RSS channel".to_string())?;
+    let channel_rest = &cleaned[channel_start..];
+    let channel = match channel_rest.rfind("</channel>") {
+        Some(end) => &channel_rest[..end],
+        None => channel_rest,
+    };
+
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    let mut rest = channel;
+    while items.len() < MAX_HEADLINES {
+        let Some((_, item_start)) = find_open_tag(rest, "item") else {
+            break;
+        };
+        let after_open = &rest[item_start..];
+        let Some(item_end) = after_open.find("</item>") else {
+            break;
+        };
+        let block = &after_open[..item_end];
+        rest = &after_open[item_end + 7..];
+
+        let Some(raw_title) = extract_tag_inner(block, "title") else {
+            continue;
+        };
+        let Some(raw_link) = extract_tag_inner(block, "link") else {
+            continue;
+        };
+        let title = extract_element_text(raw_title);
+        let link_text = extract_element_text(raw_link);
+        if title.is_empty() || link_text.is_empty() {
+            continue;
+        }
+        let Ok(url) = reqwest::Url::parse(&link_text) else {
+            continue;
+        };
+        if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+            continue;
+        }
+        let normalized = url.to_string();
+        if !seen.insert(normalized.clone()) {
+            continue;
+        }
+        let pub_date = extract_tag_inner(block, "pubDate")
+            .map(extract_element_text)
+            .filter(|text| !text.is_empty());
+        items.push(NewsItem {
+            title,
+            link: normalized,
+            pub_date,
+        });
+    }
+
+    if items.is_empty() {
+        return Err("RSS feed contained no valid headlines".into());
+    }
+    Ok(items)
+}
+
+async fn fetch_feed(client: &reqwest::Client, endpoint: &str) -> Result<Vec<NewsItem>, String> {
     let mut response = client
         .get(endpoint)
         .timeout(REFRESH_TIMEOUT)
@@ -47,10 +273,7 @@ async fn fetch_feed(client: &reqwest::Client, endpoint: &str) -> Result<String, 
         bytes.extend_from_slice(&chunk);
     }
     let xml = String::from_utf8(bytes).map_err(|error| error.to_string())?;
-    if !xml.contains("<rss") || !xml.contains("<channel") {
-        return Err("Upstream did not return an RSS feed".into());
-    }
-    Ok(xml)
+    parse_rss_items(&xml)
 }
 
 pub(crate) async fn bitcoin_news(
@@ -65,9 +288,32 @@ pub(crate) async fn bitcoin_news(
     .await
 }
 
+pub(crate) async fn trigger_news_refresh(state: &AppState) {
+    let client = state.client.clone();
+    let endpoints = state.endpoints.clone();
+    let _ = news_response(
+        state,
+        async move { fetch_feed(&client, &endpoints.news).await },
+    )
+    .await;
+}
+
+pub(crate) async fn cached_news_snapshot(state: &AppState) -> Option<FeedResponse> {
+    let cache = state.news.lock().await;
+    let items = cache.items.clone()?;
+    let expired = cache.checked_at.is_none_or(|at| {
+        state.clock.now_monotonic().saturating_duration_since(at) >= REFRESH_INTERVAL
+    });
+    Some(FeedResponse {
+        items: Some(items),
+        stale: cache.stale || expired,
+        refreshing: cache.refreshing,
+    })
+}
+
 async fn news_response(
     state: &AppState,
-    fetch: impl Future<Output = Result<String, String>> + Send + 'static,
+    fetch: impl Future<Output = Result<Vec<NewsItem>, String>> + Send + 'static,
 ) -> (StatusCode, HeaderMap, Json<FeedResponse>) {
     // Reserve one refresh under the lock, but never hold it across upstream I/O.
     // Readers return immediately, including during a cold start or slow refresh.
@@ -85,8 +331,8 @@ async fn news_response(
                 .unwrap_or_else(|_| Err("RSS refresh deadline exceeded".into()));
             let mut cache = shared.lock().await;
             match result {
-                Ok(xml) => {
-                    cache.xml = Some(xml);
+                Ok(items) => {
+                    cache.items = Some(Arc::new(items));
                     cache.stale = false;
                 }
                 Err(error) => {
@@ -100,19 +346,26 @@ async fn news_response(
         });
     }
     let mut headers = HeaderMap::new();
+    let stale = cache.stale || expired;
     if cache.refreshing {
-        headers.insert("retry-after", HeaderValue::from_static("2"));
+        let retry_after = if cache.items.is_none() { "1" } else { "2" };
+        headers.insert("retry-after", HeaderValue::from_static(retry_after));
+    } else if cache.items.is_some() && !stale {
+        headers.insert(
+            "cloudflare-cdn-cache-control",
+            HeaderValue::from_static(CDN_CACHE_CONTROL_FRESH),
+        );
     }
     (
-        if cache.xml.is_some() {
+        if cache.items.is_some() {
             StatusCode::OK
         } else {
             StatusCode::SERVICE_UNAVAILABLE
         },
         headers,
         Json(FeedResponse {
-            xml: cache.xml.clone(),
-            stale: cache.stale || expired,
+            items: cache.items.clone(),
+            stale,
             refreshing: cache.refreshing,
         }),
     )
@@ -122,33 +375,93 @@ async fn news_response(
 mod tests {
     use super::*;
 
+    fn sample_items(title: &str) -> Vec<NewsItem> {
+        vec![NewsItem {
+            title: title.into(),
+            link: "https://news.bitcoin.com/story/".into(),
+            pub_date: Some("Sat, 05 Dec 2026 10:00:00 +0000".into()),
+        }]
+    }
+
+    #[test]
+    fn parse_rss_items_trims_validates_deduplicates_and_preserves_literal_cdata() {
+        let xml = r#"<?xml version="1.0"?>
+        <rss version="2.0"><channel>
+            <title>Channel Title Ignored</title>
+            <!-- <item><title>Commented Out</title><link>https://example.com/x</link></item> -->
+            <item>
+                <title><![CDATA[Bitcoin <img src=x onerror=alert(1)>]]></title>
+                <link>https://news.bitcoin.com/example/</link>
+                <pubDate>Mon, 21 Sep 2026 12:00:00 GMT</pubDate>
+                <description><![CDATA[huge unused description]]></description>
+            </item>
+            <item>
+                <title>Unsafe link</title>
+                <link>javascript:alert(1)</link>
+            </item>
+            <item>
+                <title>Duplicate link ignored</title>
+                <link>https://news.bitcoin.com/example/</link>
+            </item>
+            <item>
+                <title>BTC &amp; Lightning &#x2014; Q4 &quot;Update&quot;</title>
+                <link>http://news.bitcoin.com/q4?a=1&amp;b=2</link>
+            </item>
+        </channel></rss>"#;
+        let items = parse_rss_items(xml).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, "Bitcoin <img src=x onerror=alert(1)>");
+        assert_eq!(items[0].link, "https://news.bitcoin.com/example/");
+        assert_eq!(
+            items[0].pub_date.as_deref(),
+            Some("Mon, 21 Sep 2026 12:00:00 GMT")
+        );
+        assert_eq!(items[1].title, "BTC & Lightning \u{2014} Q4 \"Update\"");
+        assert_eq!(items[1].link, "http://news.bitcoin.com/q4?a=1&b=2");
+        assert_eq!(items[1].pub_date, None);
+    }
+
+    #[test]
+    fn parse_rss_items_caps_at_thirty_and_rejects_empty_feeds() {
+        let mut body = String::from("<rss><channel>");
+        for i in 0..45 {
+            body.push_str(&format!(
+                "<item><title>Item {i}</title><link>https://news.bitcoin.com/{i}</link></item>"
+            ));
+        }
+        body.push_str("</channel></rss>");
+        let items = parse_rss_items(&body).unwrap();
+        assert_eq!(items.len(), MAX_HEADLINES);
+        assert_eq!(items[0].title, "Item 0");
+        assert_eq!(items[29].title, "Item 29");
+        assert!(parse_rss_items("<rss><channel/></rss>").is_err());
+        assert!(parse_rss_items("not rss").is_err());
+    }
+
     #[tokio::test]
     async fn cached_feed_and_failures_are_served_without_refetching() {
-        for (xml, stale, expected_status) in [
-            (
-                Some("<rss><channel/></rss>".to_string()),
-                false,
-                StatusCode::OK,
-            ),
-            (
-                Some("<rss><channel/></rss>".to_string()),
-                true,
-                StatusCode::OK,
-            ),
-            (None, true, StatusCode::SERVICE_UNAVAILABLE),
+        let cached = Arc::new(sample_items("Cached headline"));
+        for (items, stale, expected_status, expect_cdn_cache) in [
+            (Some(cached.clone()), false, StatusCode::OK, true),
+            (Some(cached.clone()), true, StatusCode::OK, false),
+            (None, true, StatusCode::SERVICE_UNAVAILABLE, false),
         ] {
             let state = AppState::new(reqwest::Client::new(), std::path::PathBuf::new());
             *state.news.lock().await = FeedCache {
                 checked_at: Some(Instant::now()),
-                xml: xml.clone(),
+                items: items.clone(),
                 stale,
                 refreshing: false,
             };
-            let (status, _, Json(body)) = bitcoin_news(State(state)).await;
+            let (status, headers, Json(body)) = bitcoin_news(State(state)).await;
             assert_eq!(status, expected_status);
-            assert_eq!(body.xml, xml);
+            assert_eq!(body.items, items);
             assert_eq!(body.stale, stale);
             assert!(!body.refreshing);
+            assert_eq!(
+                headers.get("cloudflare-cdn-cache-control").is_some(),
+                expect_cdn_cache
+            );
         }
     }
 
@@ -165,15 +478,18 @@ mod tests {
     #[tokio::test]
     async fn cold_start_and_expired_readers_return_while_one_refresh_is_held() {
         use tokio::sync::oneshot;
-        for previous in [None, Some("<rss><channel>old</channel></rss>".to_string())] {
+        let old = Arc::new(sample_items("Old headline"));
+        let updated = sample_items("New headline");
+        for previous in [None, Some(old.clone())] {
             let state = AppState::new(reqwest::Client::new(), std::path::PathBuf::new());
-            state.news.lock().await.xml = previous.clone();
+            state.news.lock().await.items = previous.clone();
             let (entered, started) = oneshot::channel();
             let (release, held) = oneshot::channel();
+            let next = updated.clone();
             let (status, headers, Json(body)) = news_response(&state, async move {
                 entered.send(()).unwrap();
                 held.await.unwrap();
-                Ok("<rss><channel>new</channel></rss>".into())
+                Ok(next)
             })
             .await;
             started.await.unwrap();
@@ -185,8 +501,12 @@ mod tests {
                     StatusCode::SERVICE_UNAVAILABLE
                 }
             );
-            assert_eq!(headers["retry-after"], "2");
-            assert_eq!(body.xml, previous);
+            assert_eq!(
+                headers["retry-after"],
+                if previous.is_some() { "2" } else { "1" }
+            );
+            assert!(headers.get("cloudflare-cdn-cache-control").is_none());
+            assert_eq!(body.items, previous);
             assert!(body.stale && body.refreshing);
             for _ in 0..64 {
                 let (_, _, Json(body)) = tokio::time::timeout(
@@ -195,36 +515,40 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                assert_eq!(body.xml, previous);
+                assert_eq!(body.items, previous);
                 assert!(body.refreshing);
             }
             release.send(()).unwrap();
             settled(&state).await;
-            let (_, _, Json(body)) = news_response(&state, std::future::pending()).await;
-            assert_eq!(
-                body.xml.as_deref(),
-                Some("<rss><channel>new</channel></rss>")
-            );
+            let (_, headers, Json(body)) = news_response(&state, std::future::pending()).await;
+            assert_eq!(body.items.as_deref(), Some(&updated));
             assert!(!body.stale && !body.refreshing);
+            assert_eq!(
+                headers["cloudflare-cdn-cache-control"],
+                CDN_CACHE_CONTROL_FRESH
+            );
         }
     }
 
     #[tokio::test]
     async fn failure_preserves_cached_feed_and_retries_only_after_backoff() {
         let app = crate::test_support::TestApp::new().await;
-        app.state.news.lock().await.xml = Some("old feed".into());
+        let old = Arc::new(sample_items("Old headline"));
+        let recovered = sample_items("Recovered headline");
+        app.state.news.lock().await.items = Some(old.clone());
         let _ = news_response(&app.state, async { Err("fixture failure".into()) }).await;
         settled(&app.state).await;
         app.clock
             .advance_monotonic(REFRESH_INTERVAL - Duration::from_secs(1));
         let (_, _, Json(body)) = news_response(&app.state, std::future::pending()).await;
-        assert_eq!(body.xml.as_deref(), Some("old feed"));
+        assert_eq!(body.items, Some(old));
         assert!(body.stale && !body.refreshing);
         app.clock.advance_monotonic(Duration::from_secs(1));
-        let _ = news_response(&app.state, async { Ok("recovered feed".into()) }).await;
+        let next = recovered.clone();
+        let _ = news_response(&app.state, async move { Ok(next) }).await;
         settled(&app.state).await;
         let (_, _, Json(body)) = news_response(&app.state, std::future::pending()).await;
-        assert_eq!(body.xml.as_deref(), Some("recovered feed"));
+        assert_eq!(body.items.as_deref(), Some(&recovered));
         assert!(!body.stale && !body.refreshing);
     }
 

@@ -216,19 +216,28 @@ price work through its commit within the same configured HTTP shutdown budget.
 ## Other HTTP routes
 
 - **`GET /api/news`** ([`src/news.rs`](../src/news.rs)): Serves an in-memory
-  Bitcoin.com RSS cache (`{"xml": "<rss...>" | null, "stale": bool, "refreshing": bool}`).
-  Returns HTTP `200` when cached XML is present (including stale cache) or `503`
-  when empty; adds `Retry-After: 2` whenever a single background refresh
-  (12-second timeout, 2 MiB body cap, 5-minute refresh/failure interval) is in
-  flight.
+  server-parsed Bitcoin.com RSS cache
+  (`{"items": [{"title": "...", "link": "...", "pub_date": "..." | null}, ...], "stale": bool, "refreshing": bool}`,
+  trimmed to at most 30 validated `http`/`https` headline items).
+  Returns HTTP `200` when cached items are present (including stale cache, adding
+  `Cloudflare-CDN-Cache-Control: public, max-age=60, stale-while-revalidate=240`
+  when fresh) or `503` when empty; adds `Retry-After: 1` whenever a single
+  background refresh (12-second timeout, 2 MiB body cap, 5-minute
+  refresh/failure interval) is in flight on an empty cache.
 - **`GET /health`** ([`src/handlers.rs`](../src/handlers.rs)): Verifies SQLite
   readability without activating viewers, calling upstream providers, or
   creating a missing database. Returns `200` `{"status": "ok"}` or `503`
   `{"status": "unavailable"}`.
-- **`GET /`, `GET /assets/dashboard.css`, `GET /assets/dashboard.js`**
-  ([`src/ui.rs`](../src/ui.rs)): Serve embedded dashboard assets with
-  `Cache-Control: no-cache` and security headers; CSS and JS emit content-derived
-  weak ETags (`W/"..."`) and honor `If-None-Match` with `304 Not Modified`.
+- **`GET /`, `GET /assets/dashboard.<sha256-16>.{css,js}`, `GET /assets/dashboard.{css,js}`**
+  ([`src/ui.rs`](../src/ui.rs)): `GET /` server-renders the current cached price
+  and headlines plus an OWASP-escaped inert `<script id="initial-state" type="application/json">`
+  block under strict CSP (`Cache-Control: no-store`, `Link: rel=preload` for the
+  hashed CSS/JS assets, and `Cloudflare-CDN-Cache-Control: public, max-age=2, stale-while-revalidate=5`
+  when `LIVE` and not refreshing). Hashed `/assets/dashboard.<sha256-16>.{css,js}`
+  routes return `Cache-Control: public, max-age=31536000, immutable` and weak
+  ETags (`304 Not Modified` on `If-None-Match`); mismatched hashes return `404`
+  with `Cache-Control: no-store`. Legacy `/assets/dashboard.{css,js}` routes
+  keep `Cache-Control: no-cache` and weak ETag `304` revalidation.
 
 ## Integration checks
 

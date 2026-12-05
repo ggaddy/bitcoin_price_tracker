@@ -300,6 +300,7 @@ async fn unavailable_and_database_read_failure_expose_consistent_contracts() {
     let conn = rusqlite::Connection::open(&app.state.db_path).unwrap();
     conn.execute_batch("ALTER TABLE provider_health RENAME TO private_health;")
         .unwrap();
+    app.state.clear_price_cache();
     let (http, unreadable) = app.refresh_and_price().await;
     assert_eq!(http, StatusCode::INTERNAL_SERVER_ERROR);
     assert_freshness_contract(&unreadable, "UNAVAILABLE", 0);
@@ -360,6 +361,7 @@ async fn unknown_and_future_observations_do_not_reuse_snapshot_aggregates() {
             WHEN 'Kraken' THEN 1699999910 ELSE 1699999911 END;",
     )
     .unwrap();
+    app.state.clear_price_cache();
     let (_, data) = app.refresh_and_price().await;
     assert_eq!(data["sources"][0]["freshness"], "unknown");
     assert_eq!(data["sources"][1]["freshness"], "future");
@@ -371,12 +373,14 @@ async fn unknown_and_future_observations_do_not_reuse_snapshot_aggregates() {
     assert_eq!(data["status"], "DEGRADED");
     conn.execute("UPDATE source_prices SET last_success_at_unix = NULL", [])
         .unwrap();
+    app.state.clear_price_cache();
     let (status, unknown) = app.refresh_and_price().await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(unknown["status"], "STALE");
     assert!(unknown["average_price"].is_null());
     conn.execute("UPDATE source_prices SET price_usd = 0", [])
         .unwrap();
+    app.state.clear_price_cache();
     let (status, invalid) = app.refresh_and_price().await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(invalid["status"], "UNAVAILABLE");
@@ -652,6 +656,7 @@ async fn invalid_retained_quote_is_excluded_when_healthy_providers_refresh() {
         [],
     )
     .unwrap();
+    app.state.clear_price_cache();
     app.upstreams
         .provider(UpstreamSource::CoinGecko)
         .set_response(FixtureResponse::json(json!({})));
@@ -1471,7 +1476,8 @@ async fn presence_expiring_during_database_inspection_prevents_dispatch() {
     app.presence(true).await;
     app.refresh_and_price().await;
     app.clock.advance(Duration::from_secs(10));
-    // Block snapshot inspection after the initial viewer check, before dispatch.
+    // Block cold snapshot inspection after the initial viewer check, before dispatch.
+    app.state.clear_price_cache();
     let conn = rusqlite::Connection::open(&app.state.db_path).unwrap();
     conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
     let request = app.refresh_and_price();
@@ -1614,4 +1620,70 @@ async fn refresh_merges_the_latest_stored_observations_at_commit_time() {
     assert_eq!(coinbase.price_usd, 150000.0);
     assert_eq!(coinbase.last_success_at_unix, Some(TEST_NOW + 8));
     assert_eq!(app.upstreams.request_counts(), [2, 1, 1, 1]);
+}
+
+#[tokio::test]
+async fn cached_price_reads_serve_from_memory_without_touching_sqlite() {
+    let app = TestApp::new().await;
+    app.presence(true).await;
+    let (status, seeded) = app.refresh_and_price().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(seeded["status"], "LIVE");
+
+    let conn = rusqlite::Connection::open(&app.state.db_path).unwrap();
+    conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+    let (read_status, cached) = tokio::time::timeout(Duration::from_millis(250), app.price())
+        .await
+        .expect("cached /api/price read blocked on SQLite");
+    assert_eq!(read_status, StatusCode::OK);
+    assert_eq!(quote_values(&cached), quote_values(&seeded));
+    conn.execute_batch("COMMIT;").unwrap();
+
+    // GET /health must continue probing SQLite directly.
+    let moved = app.state.db_path.with_extension("moved");
+    std::fs::rename(&app.state.db_path, &moved).unwrap();
+    let (health_status, _) = app.request(axum::http::Method::GET, "/health", None).await;
+    assert_eq!(health_status, StatusCode::SERVICE_UNAVAILABLE);
+    let (still_cached_status, _) = app.price().await;
+    assert_eq!(still_cached_status, StatusCode::OK);
+    std::fs::rename(&moved, &app.state.db_path).unwrap();
+}
+
+#[tokio::test]
+async fn cold_start_incremental_commit_publishes_first_quote_while_slow_provider_stalls() {
+    let app = TestApp::new().await;
+    let slow = app.upstreams.provider(UpstreamSource::CoinGecko);
+    let release = slow.hold_responses();
+    app.presence(true).await;
+
+    // Trigger cold-start refresh; CoinGecko is held while Coinbase/Kraken/Gemini respond immediately.
+    let (initial_status, initial) = app.price().await;
+    assert_eq!(initial_status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(initial["refreshing"], true);
+
+    // Wait briefly for the incremental cold-start commit while CoinGecko is still held.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let (status, body) = app.price().await;
+        if status == StatusCode::OK {
+            assert_eq!(body["refreshing"], true);
+            assert!(body["average_price"].is_f64());
+            assert!(!body["sources"].as_array().unwrap().is_empty());
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cold-start incremental commit did not publish first quote while slow provider stalled"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Release slow provider and verify all 4 quotes converge cleanly in one single batch.
+    release.add_permits(1);
+    app.wait_for_refresh().await;
+    let (final_status, final_body) = app.price().await;
+    assert_eq!(final_status, StatusCode::OK);
+    assert_eq!(final_body["status"], "LIVE");
+    assert_eq!(final_body["sources"].as_array().unwrap().len(), 4);
+    assert_eq!(app.upstreams.request_counts(), [1; 4]);
 }
