@@ -160,6 +160,10 @@ pub(crate) async fn refresh_snapshot(
         state.clock.now_unix(),
     )
     .await
+    .map(|(saved, committed)| {
+        state.set_cached_price_state(committed);
+        saved
+    })
     .map_err(RefreshError);
     RefreshOutcome { failures, stored }
 }

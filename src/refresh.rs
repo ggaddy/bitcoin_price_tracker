@@ -54,11 +54,17 @@ impl PriceRefresh {
 }
 
 pub(crate) async fn cached_prices(state: &AppState) -> (StatusCode, PriceResponse) {
-    // Reserve refresh ownership before inspecting SQLite so concurrent readers
-    // cannot dispatch overlapping attempts. Readers never wait for ownership
-    // or for provider network requests; storage owns merging each result.
+    // Reserve refresh ownership before inspecting stored state so concurrent readers
+    // cannot dispatch overlapping attempts. Readers serve from the in-process cache
+    // synced on SQLite commit and never wait for ownership, provider I/O, or blocking
+    // SQLite reads; storage owns merging each result.
     let owner = state.refresh.coordinator.clone().try_lock_owned().ok();
-    let stored_snapshot = load_price_state(state.db_path.clone()).await;
+    let stored_snapshot = match state.cached_price_state() {
+        Some(cached) => Ok(cached),
+        None => load_price_state(state.db_path.clone())
+            .await
+            .map(|loaded| state.set_cached_price_state_if_empty(loaded)),
+    };
     let active_viewers = active_viewer_count(state).await;
     let response_now = state.clock.now_unix();
     let (stored, read_failed) = match stored_snapshot {
@@ -66,10 +72,10 @@ pub(crate) async fn cached_prices(state: &AppState) -> (StatusCode, PriceRespons
         Err(error) => {
             warn!(error = %error, "failed to load SQLite price state");
             (
-                StoredPriceState {
+                Arc::new(StoredPriceState {
                     snapshot: None,
                     provider_health: Vec::new(),
-                },
+                }),
                 true,
             )
         }
@@ -140,14 +146,14 @@ pub(crate) async fn cached_prices(state: &AppState) -> (StatusCode, PriceRespons
         refresh_skipped_reason = Some("Refresh skipped: another refresh is in progress.".into());
     }
     let had_snapshot = stored.snapshot.is_some();
-    let (quotes, mut warnings) = stored.snapshot.map_or_else(
+    let (quotes, mut warnings) = stored.snapshot.as_ref().map_or_else(
         || {
             (
                 Vec::new(),
                 vec!["No stored BTC price snapshot is available yet.".to_string()],
             )
         },
-        |snapshot| (snapshot.sources, snapshot.warnings),
+        |snapshot| (snapshot.sources.clone(), snapshot.warnings.clone()),
     );
     let mut evaluated = evaluate_quotes(quotes, &stored.provider_health, response_now);
     if !report.errors.is_empty() && evaluated.status == PriceStatus::Live {
@@ -180,7 +186,7 @@ pub(crate) async fn cached_prices(state: &AppState) -> (StatusCode, PriceRespons
             symbol: "BTC",
             currency: "USD",
             sources: evaluated.sources,
-            provider_health: stored.provider_health,
+            provider_health: stored.provider_health.clone(),
             average_price: evaluated.average_price,
             spread: evaluated.spread,
             status: evaluated.status,

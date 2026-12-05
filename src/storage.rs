@@ -22,7 +22,7 @@ pub(crate) struct SnapshotRecord {
     refreshed_source: Option<String>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StoredPriceState {
     pub(crate) snapshot: Option<SnapshotRecord>,
     pub(crate) provider_health: Vec<ProviderHealth>,
@@ -197,16 +197,27 @@ pub(crate) async fn store_refresh(
     refreshed: Vec<StoredQuote>,
     health: Vec<ProviderHealth>,
     fetched_at_unix: i64,
-) -> Result<bool, String> {
-    run_blocking(move || store_refresh_sync(&db_path, refreshed, health, fetched_at_unix)).await
+) -> Result<(bool, StoredPriceState), String> {
+    run_blocking(move || store_refresh_state_sync(&db_path, refreshed, health, fetched_at_unix))
+        .await
 }
 
+#[cfg(test)]
 fn store_refresh_sync(
     db_path: &Path,
     refreshed: Vec<StoredQuote>,
     health: Vec<ProviderHealth>,
     fetched_at_unix: i64,
 ) -> Result<bool, String> {
+    store_refresh_state_sync(db_path, refreshed, health, fetched_at_unix).map(|(saved, _)| saved)
+}
+
+fn store_refresh_state_sync(
+    db_path: &Path,
+    refreshed: Vec<StoredQuote>,
+    health: Vec<ProviderHealth>,
+    fetched_at_unix: i64,
+) -> Result<(bool, StoredPriceState), String> {
     if refreshed
         .iter()
         .any(|quote| !is_valid_price(quote.price_usd))
@@ -249,9 +260,13 @@ fn store_refresh_sync(
     }
 
     write_provider_health(&tx, health)?;
+    let committed = StoredPriceState {
+        snapshot: read_snapshot(&tx, || {})?,
+        provider_health: read_provider_health(&tx)?,
+    };
     tx.commit()
         .map_err(|error| format!("failed to commit refresh transaction: {error}"))?;
-    Ok(has_quotes)
+    Ok((has_quotes, committed))
 }
 
 fn merge_snapshot_sources(

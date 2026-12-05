@@ -37,6 +37,7 @@ async fn serve() {
     assert!(!database.exists(), "fixture requires a new database");
     init_db(database.clone()).await.unwrap();
     let state = AppState::with_dependencies(client, database, endpoints, Arc::new(SystemClock));
+    state.warm_price_cache().await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = RuntimeConfig::default();
     let ready = serde_json::json!({

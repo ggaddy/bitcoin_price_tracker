@@ -53,6 +53,10 @@ fn main() -> ExitCode {
             .map_err(|error| format!("failed to bind {}: {error}", config.bind_address))?;
         tracing::info!(address = %config.bind_address, max_viewers = config.max_viewers, "server listening");
         let state = AppState::new(client, db_path).with_config(config);
+        state
+            .warm_price_cache()
+            .await
+            .map_err(|error| format!("SQLite price cache warm-up failed: {error}"))?;
         lifecycle::serve_tracker_until(listener, state, lifecycle::shutdown_signal()).await
     });
     // Bound cleanup of any blocking SQLite jobs after the HTTP drain deadline.
