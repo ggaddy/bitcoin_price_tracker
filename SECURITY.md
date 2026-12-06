@@ -13,7 +13,7 @@ current work is tracked in Beads.
 [CI](.github/workflows/ci.yml) runs `cargo audit --deny warnings` and
 `npm audit --audit-level=low` on pull requests, pushes to `master`, and weekly.
 Both jobs fail visibly without `continue-on-error`. RustSec uses `cargo-audit`
-`0.23.0` with the application's pinned Rust `1.100.0` toolchain. Browser test
+`0.23.0` with the application's pinned Rust `1.100.1` toolchain. Browser test
 packages in `tests/browser` are included in the npm scan.
 
 There are currently no accepted Rust or npm advisories. Before adding an
@@ -25,7 +25,7 @@ fix is available. Never suppress a scanner failure merely to pass CI.
 
 ## Runtime images and release checks
 
-The [Dockerfile](Dockerfile) builds on a digest-pinned Rust `1.100.0` image,
+The [Dockerfile](Dockerfile) builds on a digest-pinned Rust `1.100.1` image,
 prunes a digest-pinned Debian 13 distroless `cc` filesystem with
 [scripts/prune_runtime.py](scripts/prune_runtime.py) to retain only the
 executable's four-library native dependency chain and reviewed built-in
@@ -42,7 +42,7 @@ Release tags (`vMAJOR.MINOR.PATCH`) trigger
 exact-commit CI, verifies the tagged commit matches current `master`, builds a
 local candidate, runs [scripts/verify_runtime.py](scripts/verify_runtime.py)
 and [scripts/verify_runtime_network.py](scripts/verify_runtime_network.py),
-scans that exact candidate with Grype `v0.121.3`, checks exception expiry via
+scans that exact candidate with Grype `v0.122.1`, checks exception expiry via
 [scripts/check_image_exceptions.py](scripts/check_image_exceptions.py), and
 publishes that same candidate without rebuilding. PR/master CI scans its built
 image; weekly CI also resolves and scans the published `latest` digest.
@@ -62,14 +62,14 @@ protect the maintainer account and `DOCKERHUB_TOKEN` secret.
 Authoritative exception matchers and the enforced review deadline live in
 [.grype.yaml](.grype.yaml).
 
-- **Current review deadline:** before **2026-12-07** (enforced by
+- **Current review deadline:** before **2027-01-05** (enforced by
   [scripts/check_image_exceptions.py](scripts/check_image_exceptions.py) in CI
   and release workflows).
 - **Owner:** repository maintainer `ggaddy`.
-- **Next review tracking:** Beads `bitcoin_price_tracker-12z`.
+- **Next review tracking:** Beads `bitcoin_price_tracker-cr4`.
 - **Latest review evidence:**
-  [November 10, 2026 full exception renewal](docs/security/review-history.md#november-10-2026-full-exception-renewal)
-  and [exception-renewal-2026-11-10.json](docs/security/exception-renewal-2026-11-10.json).
+  [December 5, 2026 dependency refresh and exception renewal](docs/security/review-history.md#december-5-2026-dependency-refresh-and-exception-renewal)
+  and [exception-renewal-2026-12-05.json](docs/security/exception-renewal-2026-12-05.json).
 
 Retained exceptions are **applicability decisions**, not patched packages or a
 clean scan. Every matcher in `.grype.yaml` must pin the exact CVE, Debian binary
@@ -83,16 +83,22 @@ environment change.
 
 ### Active runtime image exceptions
 
-All 7 exact-version matchers in [.grype.yaml](.grype.yaml) cover five Debian 13
-advisories with no supported trixie fix as of the 2026-11-10 review:
+Five exact-version matchers in [.grype.yaml](.grype.yaml) cover three Debian 13
+advisories with no supported trixie fix on the current candidate image (`libc6`
+`2.41-12+deb13u5`, which fixes `CVE-2026-5435` and `CVE-2026-19499`):
 
 | Advisory | Exact Debian package(s) / version | Mitigating guard & applicability | Removal tracking |
 | --- | --- | --- | --- |
-| [CVE-2026-84243](https://security-tracker.debian.org/tracker/CVE-2026-84243) | `libc6` `2.41-12+deb13u4` | Image sets `LANG=C` and `LC_ALL=C`; `verify_runtime.py` enforces `LC_ALL=C` and rejects gettext/text-domain and locale-selection imports. No client-controlled env/locale or SSH. | `bitcoin_price_tracker-wbt`, [GitHub #40](https://github.com/ggaddy/bitcoin_price_tracker/issues/40) |
-| [CVE-2026-5435](https://security-tracker.debian.org/tracker/CVE-2026-5435) | `libc6` `2.41-12+deb13u4` | `verify_runtime.py` rejects DNS-printing imports/exports and `libresolv` is absent; built-in files/DNS lookup verified by `verify_runtime_network.py`. | `bitcoin_price_tracker-w9n` |
-| [CVE-2026-19499](https://security-tracker.debian.org/tracker/CVE-2026-19499) | `libc6` `2.41-12+deb13u4` | `verify_runtime.py` rejects `strfmon` / `strfmon_l` imports; currencies format in the browser with `Intl.NumberFormat`. | `bitcoin_price_tracker-w9n` |
+| [CVE-2026-84243](https://security-tracker.debian.org/tracker/CVE-2026-84243) | `libc6` `2.41-12+deb13u5` | Image sets `LANG=C` and `LC_ALL=C`; `verify_runtime.py` enforces `LC_ALL=C` and rejects gettext/text-domain and locale-selection imports. No client-controlled env/locale or SSH. | `bitcoin_price_tracker-wbt`, [GitHub #40](https://github.com/ggaddy/bitcoin_price_tracker/issues/40) |
 | [CVE-2026-95619](https://security-tracker.debian.org/tracker/CVE-2026-95619) | `gcc-14-base`, `libgcc-s1` `14.2.0-19` | `gcc-14-base` is docs/licensing only; `libgcc-s1` is unwinding only. `libstdc++`/`libgomp` are absent and `verify_runtime.py` rejects C++ (`_Z*`) imports. | `bitcoin_price_tracker-hcw` |
 | [CVE-2026-102010](https://security-tracker.debian.org/tracker/CVE-2026-102010) | `gcc-14-base`, `libgcc-s1` `14.2.0-19` | No C++ runtime or `libstdc++` container is shipped or linked; enforced by `verify_runtime.py`. | `bitcoin_price_tracker-hcw` |
+
+Three transitional exact-version `libc6` `2.41-12+deb13u4` matchers
+(`CVE-2026-84243`, `CVE-2026-5435`, and `CVE-2026-19499`) remain in
+[.grype.yaml](.grype.yaml) strictly for weekly scans of the still-published
+`v2.11.0` digest until a `deb13u5` release replaces
+`agaddy/bitcoin_price_tracker:latest` (`bitcoin_price_tracker-w9n`,
+`bitcoin_price_tracker-cr4`). They cannot match `2.41-12+deb13u5`.
 
 [scripts/verify_runtime.py](scripts/verify_runtime.py) inspects the exact image
 binary and filesystem to enforce the five-ELF inventory (executable plus

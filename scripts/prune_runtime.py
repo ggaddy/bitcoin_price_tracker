@@ -40,15 +40,15 @@ def prune(root, executable, report):
         path.unlink()
 
     # files/dns NSS are built into this reviewed libc, and the image enforces C locale.
-    assert 'Version: 2.41-12+deb13u4\n' in (status / 'libc6').read_text()
+    assert 'Version: 2.41-12+deb13u5\n' in (status / 'libc6').read_text()
     symbols = readelf(executable, '--dyn-syms')
     imports = {line.split()[7].split('@')[0] for line in symbols.splitlines()
                if len(line.split()) >= 8 and line.split()[6] == 'UND'}
     locale_imports = {'iconv', 'iconv_open', 'iconv_close', 'setlocale', 'uselocale'}
     assert not imports & locale_imports, f'Review charset/locale modules: {imports & locale_imports}'
 
-    retired = {'libssl3t64': '3.5.7-1~deb13u3', 'zlib1g': '1:1.3.dfsg+really1.3.1-1+deb13u1',
-               'libstdc++6': '14.2.0-19', 'libgomp1': '14.2.0-19', 'libzstd1': '1.5.7+dfsg-1'}
+    retired = {'libssl3t64': '3.5.10-1~deb13u1', 'zlib1g': '1:1.3.dfsg+really1.3.1-1+deb13u1',
+               'libstdc++6': '14.2.0-19', 'libgomp1': '14.2.0-19', 'libzstd1': '1.5.7+dfsg-1+deb13u1'}
     for package, version in retired.items():
         metadata = status / package
         assert f'Version: {version}\n' in metadata.read_text(), f'Review changed {package}'

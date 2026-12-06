@@ -1,9 +1,37 @@
 # AUD-07: package/version-scoped exposure review in SECURITY.md.
-# Full review: 2026-11-10 America/Chicago; SECURITY.md / bitcoin_price_tracker-12z.
-# Review by: 2026-12-07
+# Full review: 2026-12-05 America/Chicago; SECURITY.md / bitcoin_price_tracker-cr4.
+# Review by: 2027-01-05
 # Keep reviewed findings visible in CI logs. No blanket severity/fix-state ignores.
 show-suppressed: true
 ignore:
+  # Active candidate image (libc6 2.41-12+deb13u5 fixes CVE-2026-5435 and CVE-2026-19499).
+  - vulnerability: CVE-2026-84243
+    package:
+      name: '^libc6$'
+      version: 2.41-12+deb13u5
+      type: deb
+  - vulnerability: CVE-2026-95619
+    package:
+      name: gcc-14-base
+      version: 14.2.0-19
+      type: deb
+  - vulnerability: CVE-2026-95619
+    package:
+      name: libgcc-s1
+      version: 14.2.0-19
+      type: deb
+  - vulnerability: CVE-2026-102010
+    package:
+      name: gcc-14-base
+      version: 14.2.0-19
+      type: deb
+  - vulnerability: CVE-2026-102010
+    package:
+      name: libgcc-s1
+      version: 14.2.0-19
+      type: deb
+  # Transitional exact-version matchers for still-published v2.11.0 (libc6 2.41-12+deb13u4)
+  # until a deb13u5 release replaces agaddy/bitcoin_price_tracker:latest.
   - vulnerability: CVE-2026-84243
     package:
       name: '^libc6$'
@@ -18,24 +46,4 @@ ignore:
     package:
       name: libc6
       version: 2.41-12+deb13u4
-      type: deb
-  - vulnerability: CVE-2026-95619
-    package:
-      name: gcc-14-base
-      version: 14.2.0-19
-      type: deb
-  - vulnerability: CVE-2026-95619
-    package:
-      name: libgcc-s1
-      version: 14.2.0-19
-      type: deb
-  - vulnerability: CVE-2026-102010
-    package:
-      name: gcc-14-base
-      version: 14.2.0-19
-      type: deb
-  - vulnerability: CVE-2026-102010
-    package:
-      name: libgcc-s1
-      version: 14.2.0-19
       type: deb

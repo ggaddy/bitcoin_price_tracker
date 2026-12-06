@@ -182,7 +182,7 @@ Other findings remain visible and the High/Critical threshold is unchanged.
 ### November 7, 2026 runtime advisory assessment
 
 Reviewed on **2026-11-07 UTC** for `bitcoin_price_tracker-o6i`. Owner: `ggaddy`.
-The [machine-readable evidence](runtime-review-2026-11-07.json)
+The machine-readable evidence (`runtime-review-2026-11-07.json`, archived in Git history)
 records exact image identities, build-input and executable hashes, all findings,
 vendor assessments, runtime verification, advisory checks, and commands. The
 candidate was built from clean `origin/master` revision
@@ -255,7 +255,7 @@ remain unchanged. No image was published and no production rollout occurred.
 ### November 7, 2026 zlib remediation
 
 Local remediation for `bitcoin_price_tracker-he8` and `bitcoin_price_tracker-dd1`.
-Owner: `ggaddy`. The [remediation evidence](zlib-remediation-2026-11-07.json)
+Owner: `ggaddy`. The remediation evidence (`zlib-remediation-2026-11-07.json`, archived in Git history)
 records the exact candidate, scan results, package-file comparison and controls.
 This subsection supersedes the earlier assessment's local-candidate failure;
 that historical image and its evidence are preserved.
@@ -318,7 +318,7 @@ this local remediation does not publish an image or establish a production rollo
 ### November 7, 2026 complete runtime library audit
 
 Follow-up for `bitcoin_price_tracker-yhq`, based on merged PR #44 revision
-`64ce88c`. Owner: `ggaddy`. The [machine-readable library audit](runtime-libraries-2026-11-07.json)
+`64ce88c`. Owner: `ggaddy`. The machine-readable library audit (`runtime-libraries-2026-11-07.json`, archived in Git history)
 records the complete before/after ELF inventory, package removal, retained
 dependency graph, image identities, hashes, verification and scanner controls.
 
@@ -394,7 +394,7 @@ release replaces it. `bitcoin_price_tracker-31u` tracks that release and
 ### November 10, 2026 dependency and native-library refresh
 
 Reviewed on **2026-11-10 America/Chicago** for `bitcoin_price_tracker-qf0`.
-[Exact candidate evidence](dependency-upgrades-2026-11-10.json)
+Exact candidate evidence (`dependency-upgrades-2026-11-10.json`, archived in Git history)
 records the build inputs, image and ELF hashes, imports, package findings,
 scanner database, and validation commands. This review covers the local
 Linux/amd64 upgrade candidate; it does not renew exception deadlines or establish
@@ -445,7 +445,7 @@ gate. No image was published or deployed.
 Reviewed **2026-11-10 America/Chicago** for `bitcoin_price_tracker-51c`. Owner for
 each of the **seven retained matchers**: `ggaddy`. Review again before
 **2026-12-07**, tracked by `bitcoin_price_tracker-12z`. The
-[renewal evidence](exception-renewal-2026-11-10.json) records current
+renewal evidence (`exception-renewal-2026-11-10.json`, archived in Git history) records current
 vendor-page hashes, exact image identities, package versions, native symbols,
 scans and controls. This refreshes the earlier renewal proposed in
 [PR #46](https://github.com/ggaddy/bitcoin_price_tracker/pull/46) for the upgraded
@@ -505,6 +505,64 @@ Review sooner on supported fixes, new advisories, or native/runtime/locale/NSS
 changes, and remove obsolete matchers promptly. Deadline controls still pass
 before expiry and fail on/after expiry or when the review date is absent. This
 changes policy and documentation only; no image was published or deployed.
+
+### December 5, 2026 dependency refresh and exception renewal
+
+Reviewed **2026-12-05 America/Chicago** for `bitcoin_price_tracker-12z` alongside
+the December dependency refresh and review of open Dependabot PRs (#64, #65, #67,
+#68). Owner for retained matchers: `ggaddy`. Review again before **2027-01-05**,
+tracked by `bitcoin_price_tracker-cr4`. Full structured evidence is recorded in
+[exception-renewal-2026-12-05.json](exception-renewal-2026-12-05.json).
+
+The dependency refresh upgrades Rust to **1.100.1** (builder digest
+`sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85`), updates
+25 locked Cargo packages (including `hyper` **1.13.0**, `thirtyfour` **0.38.3**,
+`rustls` **0.23.48**, `rustls-webpki` **0.103.17**, `http` **1.6.0**, `bytes`
+**1.12.2**, `mio` **1.2.5**, and `zeroize` **1.9.2**; `matchit` remains `0.8.4`
+under `axum 0.8.9`), upgrades Playwright to **1.65.2**, Node.js in CI to
+**26.14.0** LTS, Grype to **v0.122.1**, Kache to **2.5.0**, Python verification
+helper to **3.15.2-slim-bookworm**, Selenium smoke image to **4.54.0-20261124**,
+and SHA-pinned GitHub Actions (`actions/setup-node` `v7.2.0`,
+`anchore/scan-action` `v7.4.3`, and `kunobi-ninja/kache-action` `v1`). Strict
+RustSec (`cargo +1.100.1 audit --deny warnings`) and npm (`npm audit --audit-level=low`)
+scans pass with zero advisories.
+
+The supported Debian 13 distroless base updates to index
+`sha256:46bae1955087b0be4992274c775bbc94896c664fad4a45c0ab0cbbb6d4cf47ea`
+(amd64 manifest `sha256:6c6e6620ee6071f8b84af860e1833440575a87d3c6337dde55dd0c2acdd2648d`).
+It upgrades `libc6` to **`2.41-12+deb13u5`**, `base-files` to `13.8+deb13u8`, and
+retired base packages `libssl3t64` (`3.5.10-1~deb13u1`) and `libzstd1`
+(`1.5.7+dfsg-1+deb13u1`), which [scripts/prune_runtime.py](../../scripts/prune_runtime.py)
+continues to verify and remove. Fresh Debian Security Tracker records confirm
+`glibc 2.41-12+deb13u5` fixes both **CVE-2026-5435** and **CVE-2026-19499** (along
+with 12 Medium/Low `libc6` CVEs). `CVE-2026-84243` remains unfixed in trixie
+(fixed in forky/sid `2.43-8`), and `CVE-2026-95619` / `CVE-2026-102010` remain
+unfixed in trixie `gcc-14` `14.2.0-19` (fixed in sid `14.4.0-3` / `14.4.0-6`).
+
+Candidate config `sha256:09b40ce3a87809ecb0378ce3db9c94768dededb6127ad11c698e147dff4be657`
+and published `v2.11.0` (`latest`, source `b1f8d51`, registry digest
+`sha256:68b10dc03e0838f5c894e4bf82fcf9e1d017d1b684ed30befc87a3d086ef15fc`) both
+retain exactly five ELF files (the application plus `libc`, `libm`, `libgcc_s`,
+and the dynamic loader) and pass AUD-07 native import/library checks and isolated
+DNS/Rustls TLS verification (`verify_runtime_network.py`). The docker-format
+candidate passes full `verify_runtime.py` (including `LC_ALL=C`, non-root
+`10001:10001`, healthcheck, persistence, and shutdown); full `verify_runtime.py`
+on the published OCI manifest stops at the Docker `HEALTHCHECK` metadata check
+because the published OCI config omits Docker-format healthcheck metadata.
+
+Grype **v0.122.1** (2026-12-05 DB `v6.1.10`) reports **28 matches** on the
+candidate image (5 suppressed High, 10 Medium, 4 Low, 9 Negligible) — down from
+**42 matches** (7 suppressed High, 19 Medium, 7 Low, 9 Negligible) on published
+`v2.11.0`. No new High/Critical findings appear on either image. The untrimmed
+distroless base still fails `--fail-on high` on four additional High findings in
+removed `libstdc++6` and `libgomp1`. Three transitional exact-version `libc6`
+`2.41-12+deb13u4` matchers (`CVE-2026-84243`, `CVE-2026-5435`, `CVE-2026-19499`)
+remain in [.grype.yaml](../../.grype.yaml) strictly for weekly scans of published
+`v2.11.0` until a `deb13u5` release replaces `latest` (`bitcoin_price_tracker-w9n`,
+`bitcoin_price_tracker-cr4`). All eight independent single-matcher removal
+controls fail on their exact `(CVE, package, version)` pair, and all deadline
+boundary controls (`2027-01-04` pass; `2027-01-05`, `2027-01-06`, and missing date
+fail) pass. No image was tagged, published, or deployed.
 
 
 ## Tracker edge policy — verified October 11, 2026 UTC
