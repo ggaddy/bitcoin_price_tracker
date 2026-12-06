@@ -182,7 +182,7 @@ Other findings remain visible and the High/Critical threshold is unchanged.
 ### November 7, 2026 runtime advisory assessment
 
 Reviewed on **2026-11-07 UTC** for `bitcoin_price_tracker-o6i`. Owner: `ggaddy`.
-The [machine-readable evidence](runtime-review-2026-11-07.json)
+The machine-readable evidence (`runtime-review-2026-11-07.json`, archived in Git history)
 records exact image identities, build-input and executable hashes, all findings,
 vendor assessments, runtime verification, advisory checks, and commands. The
 candidate was built from clean `origin/master` revision
@@ -255,7 +255,7 @@ remain unchanged. No image was published and no production rollout occurred.
 ### November 7, 2026 zlib remediation
 
 Local remediation for `bitcoin_price_tracker-he8` and `bitcoin_price_tracker-dd1`.
-Owner: `ggaddy`. The [remediation evidence](zlib-remediation-2026-11-07.json)
+Owner: `ggaddy`. The remediation evidence (`zlib-remediation-2026-11-07.json`, archived in Git history)
 records the exact candidate, scan results, package-file comparison and controls.
 This subsection supersedes the earlier assessment's local-candidate failure;
 that historical image and its evidence are preserved.
@@ -318,7 +318,7 @@ this local remediation does not publish an image or establish a production rollo
 ### November 7, 2026 complete runtime library audit
 
 Follow-up for `bitcoin_price_tracker-yhq`, based on merged PR #44 revision
-`64ce88c`. Owner: `ggaddy`. The [machine-readable library audit](runtime-libraries-2026-11-07.json)
+`64ce88c`. Owner: `ggaddy`. The machine-readable library audit (`runtime-libraries-2026-11-07.json`, archived in Git history)
 records the complete before/after ELF inventory, package removal, retained
 dependency graph, image identities, hashes, verification and scanner controls.
 
@@ -394,7 +394,7 @@ release replaces it. `bitcoin_price_tracker-31u` tracks that release and
 ### November 10, 2026 dependency and native-library refresh
 
 Reviewed on **2026-11-10 America/Chicago** for `bitcoin_price_tracker-qf0`.
-[Exact candidate evidence](dependency-upgrades-2026-11-10.json)
+Exact candidate evidence (`dependency-upgrades-2026-11-10.json`, archived in Git history)
 records the build inputs, image and ELF hashes, imports, package findings,
 scanner database, and validation commands. This review covers the local
 Linux/amd64 upgrade candidate; it does not renew exception deadlines or establish
@@ -445,7 +445,7 @@ gate. No image was published or deployed.
 Reviewed **2026-11-10 America/Chicago** for `bitcoin_price_tracker-51c`. Owner for
 each of the **seven retained matchers**: `ggaddy`. Review again before
 **2026-12-07**, tracked by `bitcoin_price_tracker-12z`. The
-[renewal evidence](exception-renewal-2026-11-10.json) records current
+renewal evidence (`exception-renewal-2026-11-10.json`, archived in Git history) records current
 vendor-page hashes, exact image identities, package versions, native symbols,
 scans and controls. This refreshes the earlier renewal proposed in
 [PR #46](https://github.com/ggaddy/bitcoin_price_tracker/pull/46) for the upgraded
