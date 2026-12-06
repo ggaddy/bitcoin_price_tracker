@@ -48,7 +48,7 @@ the container engine's user namespace (also suitable for rootless Podman):
 ```bash
 mkdir -p data
 docker run --rm --network none --user 0:0 -v "$PWD/data:/app/data" \
-  python:3.15.0-slim-bookworm@sha256:0e019bbdfb5d9874cb2389f1c2884b64aa2ac97c99960b5bc521cef978c0617d \
+  python:3.15.2-slim-bookworm@sha256:498829c717b1e59fc42f0e7865eafe4e04ca0f70a3769d4ae70ba218df54507c \
   chown -R 10001:10001 /app/data
 docker run -d --name btc-tracker -p 3000:3000 -v "$PWD/data:/app/data" \
   --read-only --cap-drop ALL --security-opt no-new-privileges btc-matrix

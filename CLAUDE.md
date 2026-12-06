@@ -34,7 +34,7 @@ this policy; tool approval settings remain independent of repository authority.
 
 ## Build and validation
 
-Run from the repository root. Rust 1.100.0, rustfmt, and Clippy are pinned by
+Run from the repository root. Rust 1.100.1, rustfmt, and Clippy are pinned by
 [rust-toolchain.toml](rust-toolchain.toml); use locked dependencies:
 
 ```bash

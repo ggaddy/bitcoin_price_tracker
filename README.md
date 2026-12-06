@@ -8,7 +8,7 @@ frameworks, frontend build steps, or runtime CDN dependencies.
 
 ## Quick start
 
-Install Rust with `rustup` (which selects the pinned `1.100.0` toolchain in
+Install Rust with `rustup` (which selects the pinned `1.100.1` toolchain in
 [rust-toolchain.toml](rust-toolchain.toml)), then run from the repository root:
 
 ```bash
