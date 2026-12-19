@@ -17,7 +17,7 @@ args = parser.parse_args()
 volume = 'btc-runtime-test-' + uuid.uuid4().hex
 container = None
 volume_created = False
-helper = 'docker.io/library/python:3.15.2-slim-bookworm@sha256:498829c717b1e59fc42f0e7865eafe4e04ca0f70a3769d4ae70ba218df54507c'
+helper = 'docker.io/library/python:3.15.3-slim-bookworm@sha256:703fe652e2a2e47adbeaad9e7513221004a80f013c7c2e01a5ddccf2854c43cc'
 
 
 def command(*parts, check=True):
@@ -80,6 +80,10 @@ try:
         rootfs = str(Path(directory) / 'rootfs.tar')
         command('export', '--output', rootfs, container)
         with tarfile.open(rootfs) as filesystem:
+            setuid_files = [entry.name for entry in filesystem if entry.mode & 0o6000]
+            gconv_files = [entry.name for entry in filesystem
+                           if 'gconv' in Path(entry.name).parts
+                           or Path(entry.name).name.upper().startswith(('CP1255', 'CP1258'))]
             unused_files = [entry.name for entry in filesystem
                             if Path(entry.name).name.startswith(('libz.so', 'libssl.so', 'libcrypto.so',
                                                                 *retired))
@@ -97,6 +101,8 @@ try:
                             elf_files[name] = target
             nsswitch = filesystem.extractfile('etc/nsswitch.conf').read().decode()
         assert not unused_files, f'Runtime must omit retired packages: {sorted(unused_files)}'
+        assert not setuid_files, f'Runtime must omit setuid/setgid entries: {sorted(setuid_files)}'
+        assert not gconv_files, f'Runtime must omit gconv/CP1255/CP1258 files: {sorted(gconv_files)}'
         assert set(elf_files) == reviewed | {'bitcoin_price_tracker'}, sorted(elf_files)
         for name, path in elf_files.items():
             dynamic = subprocess.run(['readelf', '--dynamic', '--wide', str(path)],
@@ -116,11 +122,16 @@ try:
         blocked = {'strfmon', 'strfmon_l', '__strfmon_l',
                    'ns_printrr', 'ns_printrrf', 'fp_nquery',
                    '__ns_printrr', '__ns_printrrf', '__fp_nquery'}
-        # CVE-2026-84243 concerns LANGUAGE-controlled message catalogs. The
-        # applicability review requires the app to remain free of gettext use.
+        # CVE-2026-84243, CVE-2026-146837, and CVE-2026-146838 concern locale/message
+        # catalogs (gettext/catopen) and multibyte CP1255 conversion (wcrtomb/wcsrtombs).
+        # Applicability reviews require the app to remain free of these imports.
         blocked |= {prefix + function for prefix in ('', '__') for function in
                     ('gettext', 'dgettext', 'dcgettext', 'ngettext', 'dngettext',
                      'dcngettext', 'textdomain', 'bindtextdomain', 'bind_textdomain_codeset')}
+        blocked |= {'catopen', '__catopen', 'catgets', 'catclose'}
+        blocked |= {'wcrtomb', 'wcsrtombs', 'wcsnrtombs', 'wctomb', 'wcstombs', 'c32rtomb',
+                    '__wcrtomb_chk', '__wcsrtombs_chk', '__wcsnrtombs_chk',
+                    '__wctomb_chk', '__wcstombs_chk'}
         blocked |= {'iconv', 'iconv_open', 'iconv_close', 'setlocale', 'uselocale'}
         assert not imports & blocked, f'Review AUD-07 exposure: {sorted(imports & blocked)}'
         cpp_imports = {symbol for symbol in imports if symbol.startswith('_Z')}
@@ -134,7 +145,8 @@ try:
     wait_healthy(container)
     config = json.loads(command('inspect', container).stdout)[0]['Config']
     image_environment = dict(entry.split('=', 1) for entry in config.get('Env', []) if '=' in entry)
-    assert image_environment.get('LC_ALL') == 'C', 'Review AUD-07 gettext exposure: image must use LC_ALL=C'
+    assert image_environment.get('LANG') == 'C', 'Review AUD-07 locale exposure: image must use LANG=C'
+    assert image_environment.get('LC_ALL') == 'C', 'Review AUD-07 locale exposure: image must use LC_ALL=C'
     assert config.get('Healthcheck', {}).get('Test'), 'Image lacks HEALTHCHECK metadata; use podman build --format docker'
     user = command('inspect', '--format', '{{.Config.User}}', container).stdout.strip()
     assert user == '10001:10001', user

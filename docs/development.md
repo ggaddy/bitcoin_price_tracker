@@ -19,8 +19,8 @@ SQLite files; they do not contact public upstream APIs.
 
 ## Browser tests
 
-The deterministic Chromium suite requires Node.js 20+ (CI uses `26.14.0`) and
-pinned Playwright (`1.65.2` in [tests/browser/package.json](../tests/browser/package.json)):
+The deterministic Chromium suite requires Node.js 20+ (CI uses `26.15.1`) and
+pinned Playwright (`1.66.1` in [tests/browser/package.json](../tests/browser/package.json)):
 
 ```bash
 npm ci --prefix tests/browser
@@ -70,8 +70,9 @@ python3 scripts/verify_runtime.py --engine docker --image btc-matrix
 
 [scripts/verify_runtime.py](../scripts/verify_runtime.py) creates disposable
 containers/volumes with `--network none`, checks the complete five-ELF inventory
-(application plus four native libraries), retired-package absence, native symbol
-imports, built-in NSS configuration, `LC_ALL=C`, non-root UID/GID `10001:10001`,
+(application plus four native libraries), retired-package, `gconv`, and
+setuid/setgid absence, native symbol imports, built-in NSS configuration,
+`LANG=C` and `LC_ALL=C`, non-root UID/GID `10001:10001`,
 `--healthcheck`, seeded quotes, restart persistence, storage failure/recovery,
 bind mounts, and graceful shutdown, then cleans up its own resources.
 
@@ -107,7 +108,7 @@ scripts/run_selenium_smoke_test.sh
 ```
 
 [scripts/run_selenium_smoke_test.sh](../scripts/run_selenium_smoke_test.sh)
-runs version-tagged Selenium (`4.54.0-20261124`) and Rust (`1.100.1-bookworm`)
+runs version-tagged Selenium (`4.55.0-20261212`) and Rust (`1.100.1-bookworm`)
 containers sharing one network namespace on an ephemeral loopback port. It
 requires bind mounts and `--network container:<id>` support (Linux engines,
 including WSL).
@@ -132,7 +133,7 @@ Install a prebuilt release, or with the pinned Rust `1.100.1` toolchain (Rust
 1.95+):
 
 ```bash
-cargo install kache --locked --version 2.5.0
+cargo install kache --locked --version 2.5.1
 kache init
 ```
 
@@ -146,11 +147,11 @@ action SHAs and read-only `contents` permissions:
 
 | Job | Checks |
 | --- | --- |
-| `rust` | Rust `1.100.1` (with Kache `2.5.0`): `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` |
-| `browser` | Node `26.14.0` + Playwright Chromium: `npm test --prefix tests/browser` |
+| `rust` | Rust `1.100.1` (with Kache `2.5.1`): `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` |
+| `browser` | Node `26.15.1` + Playwright Chromium: `npm test --prefix tests/browser` |
 | `advisories` | Rust `1.100.1` + `cargo-audit` `0.23.0`: `cargo +1.100.1 audit --deny warnings` |
-| `npm-advisories` | Node `26.14.0`: `npm audit --prefix tests/browser --audit-level=low` |
-| `runtime` | `test_load_test.py`, `docker build`, `verify_runtime.py`, `verify_runtime_network.py`, `check_image_exceptions.py`, Grype `v0.122.1` (`severity-cutoff: high`, `.grype.yaml`) |
+| `npm-advisories` | Node `26.15.1`: `npm audit --prefix tests/browser --audit-level=low` |
+| `runtime` | `test_load_test.py`, `docker build`, `verify_runtime.py`, `verify_runtime_network.py`, `check_image_exceptions.py`, Grype `v0.124.0` (`severity-cutoff: high`, `.grype.yaml`) |
 | `published-image` | Weekly schedule only: `check_image_exceptions.py` + Grype scan of resolved `agaddy/bitcoin_price_tracker:latest` digest |
 
 There are no accepted Rust or npm advisories. Runtime-image applicability
@@ -175,7 +176,7 @@ git push origin "$release_tag"
 [.github/workflows/container.yml](../.github/workflows/container.yml) verifies
 the tagged commit equals `origin/master`, reruns exact-commit CI validation,
 builds a local candidate image, runs `verify_runtime.py`,
-`verify_runtime_network.py`, Grype `v0.122.1`, and `check_image_exceptions.py`,
+`verify_runtime_network.py`, Grype `v0.124.0`, and `check_image_exceptions.py`,
 and pushes that exact candidate without rebuilding as `<version>` (without
 leading `v`) and `latest`. Branch pushes and prerelease tags do not publish
 images.

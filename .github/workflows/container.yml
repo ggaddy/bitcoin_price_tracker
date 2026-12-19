@@ -61,7 +61,7 @@ jobs:
         uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           image: btc-release-candidate
-          grype-version: v0.122.1
+          grype-version: v0.124.0
           config: .grype.yaml
           severity-cutoff: high
           output-format: table

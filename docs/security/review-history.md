@@ -511,8 +511,8 @@ changes policy and documentation only; no image was published or deployed.
 Reviewed **2026-12-05 America/Chicago** for `bitcoin_price_tracker-12z` alongside
 the December dependency refresh and review of open Dependabot PRs (#64, #65, #67,
 #68). Owner for retained matchers: `ggaddy`. Review again before **2027-01-05**,
-tracked by `bitcoin_price_tracker-cr4`. Full structured evidence is recorded in
-[exception-renewal-2026-12-05.json](exception-renewal-2026-12-05.json).
+tracked by `bitcoin_price_tracker-cr4`. The structured evidence (`exception-renewal-2026-12-05.json`, archived in Git history)
+recorded the December 5 scans and controls.
 
 The dependency refresh upgrades Rust to **1.100.1** (builder digest
 `sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85`), updates
@@ -563,6 +563,75 @@ remain in [.grype.yaml](../../.grype.yaml) strictly for weekly scans of publishe
 controls fail on their exact `(CVE, package, version)` pair, and all deadline
 boundary controls (`2027-01-04` pass; `2027-01-05`, `2027-01-06`, and missing date
 fail) pass. No image was tagged, published, or deployed.
+
+### December 18, 2026 dependency refresh and exception renewal
+
+Reviewed **2026-12-18 America/Chicago** for `bitcoin_price_tracker-bmn` alongside
+the December dependency refresh superseding open Dependabot PRs (#71, #72, #73,
+#74, #75, #76). Owner for retained matchers: `ggaddy`. Review again before
+**2027-01-18**, tracked by `bitcoin_price_tracker-wvo`. Full structured evidence
+is recorded in
+[exception-renewal-2026-12-18.json](exception-renewal-2026-12-18.json).
+
+The dependency refresh keeps Rust **1.100.1** (refreshing the builder digest to
+`sha256:348bbd81d9ca743b08e1093f830fb4c0460cedbf34e99689bb8f68872a33efd8`),
+updates 37 locked Cargo packages (including `httpdate` **1.0.4**, `hyper`
+**1.13.1**, `hyper-util` **0.1.22**, `rusqlite` **0.44.0** / `libsqlite3-sys`
+**0.41.0**, `serde` **1.0.230**, `serde_json` **1.0.157**, `tokio` **1.54.2**,
+`tracing` **0.1.45**, `tracing-subscriber` **0.3.24**, `rustls` **0.23.49**,
+`aws-lc-rs` **1.20.0**, `aws-lc-sys` **0.48.0**, `hyper-rustls` **0.27.11**,
+`indexmap` **2.15.0**, `socket2` **0.6.7**, and `mio` **1.2.6** while removing 5
+unused transitive crates; `matchit` remains `0.8.4` under `axum 0.8.9`),
+upgrades Playwright to **1.66.1**, Node.js in CI to **26.15.1** LTS, Grype to
+**v0.124.0**, Kache to **2.5.1** (and `kunobi-ninja/kache-action` to latest
+`v1`), Python verification helper to **3.15.3-slim-bookworm**, and Selenium
+smoke image to **4.55.0-20261212**. Strict RustSec
+(`cargo audit --deny warnings`) and npm (`npm audit --audit-level=low`) scans
+pass with zero advisories.
+
+The supported Debian 13 distroless base updates to index
+`sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd`
+(amd64 manifest
+`sha256:c1d567fe26771fdc8e105374fd74518b8c0b0835854e50002155f8bf0c5b3136`),
+upgrading `libc6` to **`2.41-12+deb13u6`** while keeping retired base packages
+unchanged (`libssl3t64`, `zlib1g`, `libstdc++6`, `libgomp1`, `libzstd1`). Fresh
+Debian Security Tracker records confirm `glibc 2.41-12+deb13u6` fixes both
+**CVE-2026-84243** (`gettext` `LANGUAGE`) and **CVE-2026-136270**
+(`OUTPUT_CHARSET` `AT_SECURE`), retiring the active `libc6 2.41-12+deb13u5`
+matcher for `CVE-2026-84243`. Two newly published glibc advisories —
+**CVE-2026-146837** (`catopen` `LANG` path traversal, GLIBC-SA-2026-0035, open
+across all Debian suites, `nodsa` in trixie) and **CVE-2026-146838** (`CP1255`
+`MB_CUR_MAX` overflow in `wcrtomb`/`wcsrtombs` for `yi_US` locale,
+GLIBC-SA-2026-0036, fixed in sid `2.43-10`, `nodsa` in trixie) — are verified
+non-applicable: both candidate and published images ship zero `gconv`/locale
+files, zero setuid/setgid entries, `LANG=C` and `LC_ALL=C`, and zero `catopen`/
+`wcrtomb`/`wcsrtombs`/`gettext`/`iconv`/`setlocale` imports.
+[scripts/verify_runtime.py](../../scripts/verify_runtime.py) is extended to
+mechanically enforce `LANG=C`, zero `gconv`/`CP1255`/`CP1258`/setuid entries,
+and blocked `catopen` and multibyte conversion symbols. `CVE-2026-95619` and
+`CVE-2026-102010` remain unfixed in trixie `gcc-14` `14.2.0-19`.
+
+Candidate config `sha256:e7358e3e331911718a8e1d708b8d10c85c4a8e01d5675c7224a5e49d7d4c9036`
+and published `v2.11.0` (`latest`, registry digest
+`sha256:68b10dc03e0838f5c894e4bf82fcf9e1d017d1b684ed30befc87a3d086ef15fc`) both
+retain exactly five ELF files and pass isolated DNS/Rustls TLS verification
+(`verify_runtime_network.py`); the candidate passes full `verify_runtime.py`.
+
+Grype **v0.124.0** (2026-12-18 DB `v6.1.11`) reports **25 matches** on the
+candidate image (6 suppressed High, 6 Medium, 4 Low, 9 Negligible) — down from
+28 total / 10 Medium on `deb13u5` — and **47 matches** (10 suppressed High, 19
+Medium, 9 Low, 9 Negligible) on published `v2.11.0`. The untrimmed distroless
+base fails `--fail-on high` on four additional High findings in removed
+`libstdc++6` and `libgomp1`. Six transitional exact-version `libc6`
+`2.41-12+deb13u4` matchers (`CVE-2026-84243`, `CVE-2026-5435`,
+`CVE-2026-19499`, `CVE-2026-136270`, `CVE-2026-146837`, `CVE-2026-146838`)
+remain in [.grype.yaml](../../.grype.yaml) strictly for weekly scans of
+published `v2.11.0` until a `deb13u6` release replaces `latest`
+(`bitcoin_price_tracker-w9n`, `bitcoin_price_tracker-wbt`,
+`bitcoin_price_tracker-wvo`). All 12 independent single-matcher removal
+controls fail on their exact `(CVE, package, version)` pair, and all deadline
+boundary controls (`2027-01-17` pass; `2027-01-18`, `2027-01-19`, and missing
+date fail) pass. No image was tagged, published, or deployed.
 
 
 ## Tracker edge policy — verified October 11, 2026 UTC

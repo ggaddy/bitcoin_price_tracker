@@ -1,14 +1,19 @@
 # AUD-07: package/version-scoped exposure review in SECURITY.md.
-# Full review: 2026-12-05 America/Chicago; SECURITY.md / bitcoin_price_tracker-cr4.
-# Review by: 2027-01-05
+# Full review: 2026-12-18 America/Chicago; SECURITY.md / bitcoin_price_tracker-wvo.
+# Review by: 2027-01-18
 # Keep reviewed findings visible in CI logs. No blanket severity/fix-state ignores.
 show-suppressed: true
 ignore:
-  # Active candidate image (libc6 2.41-12+deb13u5 fixes CVE-2026-5435 and CVE-2026-19499).
-  - vulnerability: CVE-2026-84243
+  # Active candidate image (libc6 2.41-12+deb13u6 fixes CVE-2026-84243 and CVE-2026-136270).
+  - vulnerability: CVE-2026-146837
     package:
       name: '^libc6$'
-      version: 2.41-12+deb13u5
+      version: 2.41-12+deb13u6
+      type: deb
+  - vulnerability: CVE-2026-146838
+    package:
+      name: '^libc6$'
+      version: 2.41-12+deb13u6
       type: deb
   - vulnerability: CVE-2026-95619
     package:
@@ -31,7 +36,7 @@ ignore:
       version: 14.2.0-19
       type: deb
   # Transitional exact-version matchers for still-published v2.11.0 (libc6 2.41-12+deb13u4)
-  # until a deb13u5 release replaces agaddy/bitcoin_price_tracker:latest.
+  # until a deb13u6 release replaces agaddy/bitcoin_price_tracker:latest.
   - vulnerability: CVE-2026-84243
     package:
       name: '^libc6$'
@@ -39,11 +44,26 @@ ignore:
       type: deb
   - vulnerability: CVE-2026-5435
     package:
-      name: libc6
+      name: '^libc6$'
       version: 2.41-12+deb13u4
       type: deb
   - vulnerability: CVE-2026-19499
     package:
-      name: libc6
+      name: '^libc6$'
+      version: 2.41-12+deb13u4
+      type: deb
+  - vulnerability: CVE-2026-136270
+    package:
+      name: '^libc6$'
+      version: 2.41-12+deb13u4
+      type: deb
+  - vulnerability: CVE-2026-146837
+    package:
+      name: '^libc6$'
+      version: 2.41-12+deb13u4
+      type: deb
+  - vulnerability: CVE-2026-146838
+    package:
+      name: '^libc6$'
       version: 2.41-12+deb13u4
       type: deb
