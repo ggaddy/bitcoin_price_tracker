@@ -26,9 +26,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup show active-toolchain
       - name: Set up Kache
-        uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+        uses: kunobi-ninja/kache-action@66f8e9fa2c4dc1d4e3e1b2018a2cd8161ae41288 # v1
         with:
-          version: '2.5.0'
+          version: '2.5.1'
           cache-key-prefix: kache-rust-1.100.1
           cache-executables: true
           max-size: 2GiB
@@ -44,7 +44,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '26.14.0'
+          node-version: '26.15.1'
       - run: npm ci --prefix tests/browser
       - run: npm exec --prefix tests/browser -- playwright install --with-deps chromium
       - run: npm test --prefix tests/browser
@@ -56,9 +56,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustc +1.100.1 --version
       - name: Set up Kache
-        uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+        uses: kunobi-ninja/kache-action@66f8e9fa2c4dc1d4e3e1b2018a2cd8161ae41288 # v1
         with:
-          version: '2.5.0'
+          version: '2.5.1'
           cache-key-prefix: kache-audit-1.100.1
           cache-executables: true
           max-size: 2GiB
@@ -76,7 +76,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '26.14.0'
+          node-version: '26.15.1'
       - run: npm ci --prefix tests/browser
       - run: npm audit --prefix tests/browser --audit-level=low
   runtime:
@@ -95,7 +95,7 @@ jobs:
         uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           image: btc-ci
-          grype-version: v0.122.1
+          grype-version: v0.124.0
           config: .grype.yaml
           severity-cutoff: high
           output-format: table
@@ -116,7 +116,7 @@ jobs:
         uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           image: ${{ steps.published.outputs.image }}
-          grype-version: v0.122.1
+          grype-version: v0.124.0
           config: .grype.yaml
           severity-cutoff: high
           output-format: table

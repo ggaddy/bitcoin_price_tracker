@@ -40,7 +40,7 @@ def prune(root, executable, report):
         path.unlink()
 
     # files/dns NSS are built into this reviewed libc, and the image enforces C locale.
-    assert 'Version: 2.41-12+deb13u5\n' in (status / 'libc6').read_text()
+    assert 'Version: 2.41-12+deb13u6\n' in (status / 'libc6').read_text()
     symbols = readelf(executable, '--dyn-syms')
     imports = {line.split()[7].split('@')[0] for line in symbols.splitlines()
                if len(line.split()) >= 8 and line.split()[6] == 'UND'}

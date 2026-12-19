@@ -42,7 +42,7 @@ Release tags (`vMAJOR.MINOR.PATCH`) trigger
 exact-commit CI, verifies the tagged commit matches current `master`, builds a
 local candidate, runs [scripts/verify_runtime.py](scripts/verify_runtime.py)
 and [scripts/verify_runtime_network.py](scripts/verify_runtime_network.py),
-scans that exact candidate with Grype `v0.122.1`, checks exception expiry via
+scans that exact candidate with Grype `v0.124.0`, checks exception expiry via
 [scripts/check_image_exceptions.py](scripts/check_image_exceptions.py), and
 publishes that same candidate without rebuilding. PR/master CI scans its built
 image; weekly CI also resolves and scans the published `latest` digest.
@@ -62,14 +62,14 @@ protect the maintainer account and `DOCKERHUB_TOKEN` secret.
 Authoritative exception matchers and the enforced review deadline live in
 [.grype.yaml](.grype.yaml).
 
-- **Current review deadline:** before **2027-01-05** (enforced by
+- **Current review deadline:** before **2027-01-18** (enforced by
   [scripts/check_image_exceptions.py](scripts/check_image_exceptions.py) in CI
   and release workflows).
 - **Owner:** repository maintainer `ggaddy`.
-- **Next review tracking:** Beads `bitcoin_price_tracker-cr4`.
+- **Next review tracking:** Beads `bitcoin_price_tracker-wvo`.
 - **Latest review evidence:**
-  [December 5, 2026 dependency refresh and exception renewal](docs/security/review-history.md#december-5-2026-dependency-refresh-and-exception-renewal)
-  and [exception-renewal-2026-12-05.json](docs/security/exception-renewal-2026-12-05.json).
+  [December 18, 2026 dependency refresh and exception renewal](docs/security/review-history.md#december-18-2026-dependency-refresh-and-exception-renewal)
+  and [exception-renewal-2026-12-18.json](docs/security/exception-renewal-2026-12-18.json).
 
 Retained exceptions are **applicability decisions**, not patched packages or a
 clean scan. Every matcher in `.grype.yaml` must pin the exact CVE, Debian binary
@@ -83,27 +83,35 @@ environment change.
 
 ### Active runtime image exceptions
 
-Five exact-version matchers in [.grype.yaml](.grype.yaml) cover three Debian 13
+Six exact-version matchers in [.grype.yaml](.grype.yaml) cover four Debian 13
 advisories with no supported trixie fix on the current candidate image (`libc6`
-`2.41-12+deb13u5`, which fixes `CVE-2026-5435` and `CVE-2026-19499`):
+`2.41-12+deb13u6`, which fixes `CVE-2026-84243` and `CVE-2026-136270` in
+addition to `CVE-2026-5435` and `CVE-2026-19499`):
 
 | Advisory | Exact Debian package(s) / version | Mitigating guard & applicability | Removal tracking |
 | --- | --- | --- | --- |
-| [CVE-2026-84243](https://security-tracker.debian.org/tracker/CVE-2026-84243) | `libc6` `2.41-12+deb13u5` | Image sets `LANG=C` and `LC_ALL=C`; `verify_runtime.py` enforces `LC_ALL=C` and rejects gettext/text-domain and locale-selection imports. No client-controlled env/locale or SSH. | `bitcoin_price_tracker-wbt`, [GitHub #40](https://github.com/ggaddy/bitcoin_price_tracker/issues/40) |
+| [CVE-2026-146837](https://security-tracker.debian.org/tracker/CVE-2026-146837) | `libc6` `2.41-12+deb13u6` | `catopen` `LANG` catalog path traversal (`nodsa` in trixie). Image sets `LANG=C` and `LC_ALL=C`; `verify_runtime.py` enforces both and rejects `catopen`/`catgets`/`catclose`, `gettext`, and locale-selection imports. No client-controlled env or shell. | `bitcoin_price_tracker-i3n` |
+| [CVE-2026-146838](https://security-tracker.debian.org/tracker/CVE-2026-146838) | `libc6` `2.41-12+deb13u6` | `CP1255` `MB_CUR_MAX` overflow in `wcrtomb`/`wcsrtombs` (`yi_US` locale only; `nodsa` in trixie). All `gconv`/charset modules are pruned, `LANG=C` and `LC_ALL=C` are enforced, and `verify_runtime.py` rejects multibyte `wcrtomb`/`wcsrtombs`/`iconv`/`setlocale` imports and any `gconv`/`CP1255`/`CP1258` files. | `bitcoin_price_tracker-i3n` |
 | [CVE-2026-95619](https://security-tracker.debian.org/tracker/CVE-2026-95619) | `gcc-14-base`, `libgcc-s1` `14.2.0-19` | `gcc-14-base` is docs/licensing only; `libgcc-s1` is unwinding only. `libstdc++`/`libgomp` are absent and `verify_runtime.py` rejects C++ (`_Z*`) imports. | `bitcoin_price_tracker-hcw` |
 | [CVE-2026-102010](https://security-tracker.debian.org/tracker/CVE-2026-102010) | `gcc-14-base`, `libgcc-s1` `14.2.0-19` | No C++ runtime or `libstdc++` container is shipped or linked; enforced by `verify_runtime.py`. | `bitcoin_price_tracker-hcw` |
 
-Three transitional exact-version `libc6` `2.41-12+deb13u4` matchers
-(`CVE-2026-84243`, `CVE-2026-5435`, and `CVE-2026-19499`) remain in
-[.grype.yaml](.grype.yaml) strictly for weekly scans of the still-published
-`v2.11.0` digest until a `deb13u5` release replaces
-`agaddy/bitcoin_price_tracker:latest` (`bitcoin_price_tracker-w9n`,
-`bitcoin_price_tracker-cr4`). They cannot match `2.41-12+deb13u5`.
+Six transitional exact-version `libc6` `2.41-12+deb13u4` matchers
+(`CVE-2026-84243`, `CVE-2026-5435`, `CVE-2026-19499`, `CVE-2026-136270`,
+`CVE-2026-146837`, and `CVE-2026-146838`) remain in [.grype.yaml](.grype.yaml)
+strictly for weekly scans of the still-published `v2.11.0` digest until a
+`deb13u6` release replaces `agaddy/bitcoin_price_tracker:latest`
+(`bitcoin_price_tracker-w9n`, `bitcoin_price_tracker-wbt`,
+`bitcoin_price_tracker-wvo`,
+[GitHub #40](https://github.com/ggaddy/bitcoin_price_tracker/issues/40)). They
+cannot match `2.41-12+deb13u6`, and `v2.11.0` has been verified free of
+setuid/setgid binaries, `gconv`/locale files, and affected imports.
 
 [scripts/verify_runtime.py](scripts/verify_runtime.py) inspects the exact image
 binary and filesystem to enforce the five-ELF inventory (executable plus
-`libc`, `libm`, `libgcc_s`, and dynamic loader), retired-package absence,
-symbol-import guards, built-in NSS configuration, and `LC_ALL=C`. Bundled SQLite
+`libc`, `libm`, `libgcc_s`, and dynamic loader), retired-package, `gconv`, and
+setuid/setgid absence, symbol-import guards (`gettext`, `catopen`, `wcrtomb`/
+`wcsrtombs`, locale, `iconv`, C++ `_Z*`), built-in NSS configuration, and
+`LANG=C` / `LC_ALL=C`. Bundled SQLite
 still imports `dlopen`/`dlsym` (`unixDlOpen`); SQLite extension loading is not
 enabled and SQL queries are fixed and parameterized. These guards support
 applicability reviews; they do not prove every indirect shared-library path safe.

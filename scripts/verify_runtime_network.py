@@ -104,7 +104,7 @@ def verify(engine, image):
             (path / 'resolv.conf').write_text('nameserver 127.0.0.1\noptions timeout:1 attempts:1\n')
             (path / 'hosts').write_text('127.0.0.1 localhost hosts-only.runtime.test\n::1 localhost\n')
             fixture = command('run', '-d', '--network', 'none', '-v', directory + ':/fixture',
-                              'docker.io/library/python:3.15.2-slim-bookworm@sha256:498829c717b1e59fc42f0e7865eafe4e04ca0f70a3769d4ae70ba218df54507c', 'python3', '-c', FIXTURE).strip()
+                              'docker.io/library/python:3.15.3-slim-bookworm@sha256:703fe652e2a2e47adbeaad9e7513221004a80f013c7c2e01a5ddccf2854c43cc', 'python3', '-c', FIXTURE).strip()
             deadline = time.monotonic() + 15
             while not (path / 'ready').exists():
                 if time.monotonic() >= deadline:
