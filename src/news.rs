@@ -275,13 +275,34 @@ pub(crate) async fn bitcoin_news(
 }
 
 pub(crate) async fn trigger_news_refresh(state: &AppState) {
+    let _ = trigger_or_read_news(state).await;
+}
+
+pub(crate) async fn trigger_or_read_news(state: &AppState) -> FeedResponse {
     let client = state.client.clone();
     let endpoints = state.endpoints.clone();
-    let _ = news_response(
-        state,
-        async move { fetch_feed(&client, &endpoints.news).await },
-    )
-    .await;
+    let (_, _, Json(feed)) =
+        news_response(
+            state,
+            async move { fetch_feed(&client, &endpoints.news).await },
+        )
+        .await;
+    feed
+}
+
+pub(crate) fn project_published_news(
+    state: &AppState,
+    published: &crate::state::PublishedState,
+) -> FeedResponse {
+    let cache = &published.news;
+    let expired = cache.checked_at.is_none_or(|at| {
+        state.clock.now_monotonic().saturating_duration_since(at) >= NEWS_REFRESH_INTERVAL
+    });
+    FeedResponse {
+        items: cache.items.clone(),
+        stale: cache.stale || expired,
+        refreshing: cache.refreshing,
+    }
 }
 
 pub(crate) fn cached_news_snapshot(state: &AppState) -> Option<FeedResponse> {

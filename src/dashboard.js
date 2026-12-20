@@ -2,21 +2,30 @@
   "use strict";
   const el = Object.fromEntries(["avg", "spread", "updated", "viewers", "status", "note", "sources", "warnings", "coverage"]
     .map(id => [id, document.getElementById(id)]));
+  const feedWindow = document.getElementById("feed-window");
+  const feedList = document.getElementById("feed-list");
+  const feedStatus = document.getElementById("feed-status");
+  const feedToggle = document.getElementById("feed-toggle");
   const fmt = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 2 });
   const priceText = value => fmt.format(value).replace(/,/g, "\u2009");
-  const workers = {
-    presence: { busy: false, timer: null, controller: null, timeout: 3000 },
-    price: { busy: false, timer: null, controller: null, timeout: 8000 },
-  };
-  let sessionId, running = false, generation = 0, ageTimer = null;
-  let lastData = null, receivedAt = 0, ageStartedAt = 0, priceError = "", presenceError = "";
-  let coldRetries = 0;
-  const COLD_RETRY_DELAYS = [250, 500, 1000];
-  const nextColdDelay = () => COLD_RETRY_DELAYS[Math.min(coldRetries++, COLD_RETRY_DELAYS.length - 1)];
-  // Desynchronize retries after overload/transport failures across a bounded 1-5s window.
   const retryJitterMs = () => 1000 + Math.floor(Math.random() * 4000);
-  let nextPriceRequest = 0, appliedPriceRequest = 0;
-  let inactiveController = null;
+
+  const hasSse = typeof EventSource === "function";
+  const hasFetchFallback = typeof fetch === "function" && typeof AbortController === "function";
+
+  let running = false, generation = 0, ageTimer = null;
+  let lastData = null, receivedAt = 0, ageStartedAt = 0, priceError = "";
+  let stream = null, connectTimer = null, watchdogTimer = null, reconnectTimer = null;
+  const fallback = {
+    price: { busy: false, timer: null, controller: null },
+    news: { busy: false, timer: null, controller: null, nextCheck: 0 },
+  };
+
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+  let feedPaused = reducedMotion.matches;
+  let feedHovered = false;
+  let lastFeedKey = null;
+  let feedBottomSince = null;
 
   function status(label) {
     // Only changes are announced by role=status, never routine heartbeats.
@@ -30,19 +39,6 @@
     element.className = className;
     element.textContent = text;
     return element;
-  }
-
-  function createSession() {
-    // A new identity per document avoids copied sessionStorage identities in
-    // duplicated/opener tabs. No storage capability is needed or accessed.
-    const crypto = globalThis.crypto;
-    if (typeof crypto?.randomUUID === "function") {
-      try { return crypto.randomUUID(); } catch { /* Try random bytes below. */ }
-    }
-    if (typeof crypto?.getRandomValues === "function") {
-      return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
-    }
-    throw new Error("Secure random identifiers are unavailable.");
   }
 
   function validate(data) {
@@ -71,17 +67,13 @@
     if (!running) return;
     const warnings = [];
     if (priceError) warnings.push(priceError);
-    if (presenceError) warnings.push(presenceError);
     if (!lastData) {
-      status(priceError ? "OFFLINE" : presenceError ? "DEGRADED" : "Connecting");
+      status(priceError ? "OFFLINE" : "Connecting");
       if (priceError) el.avg.textContent = "Unavailable";
       el.avg.classList.remove("hero-price--stale");
       el.note.textContent = warnings.length ? "Connection interrupted. Retrying automatically." : "Connecting to the price feed.";
     } else {
       const data = lastData;
-      // Server evaluation precedes receipt. Count the whole request duration
-      // conservatively, without comparing the browser and server wall clocks.
-      // Unknown/future observations never become fresh solely from elapsed time.
       const now = performance.now();
       const elapsed = Math.max(0, Math.floor((now - receivedAt) / 1000));
       const ageElapsed = Math.max(0, Math.floor((now - ageStartedAt) / 1000));
@@ -98,14 +90,9 @@
       if (sources.length && !count) label = "STALE";
       else if (label === "LIVE" && count < data.coverage.configured_source_count) label = "DEGRADED";
       if (priceError) label = "OFFLINE";
-      else if (presenceError && label === "LIVE") label = "DEGRADED";
       status(label);
       let mean = null;
       contributors.forEach((source, index) => { mean = index ? mean + (source.price_usd - mean) / (index + 1) : source.price_usd; });
-      // When no fresh quotes qualify, compute a dimmed last-stored indicative
-      // average from retained stale configured-provider quotes only (never
-      // unknown/future or unrecognized legacy rows) so waking from idle avoids
-      // flashing "Unavailable" while keeping the freshness state explicit.
       const configured = data.provider_health.map(health => health.source);
       const retained = count ? [] : configured.map(name => sources
         .filter(source => source.source === name && source.currentFreshness === "stale")
@@ -130,7 +117,6 @@
       el.updated.textContent = times.length ? new Date(Math.max(...times) * 1000).toLocaleString() : "Unknown";
       el.note.textContent = priceError
         ? `Connection interrupted. Retaining last received quotes; report received ${elapsed}s ago. Retrying automatically.`
-        : presenceError ? "Viewer heartbeat failed. Displaying available quotes while retrying."
         : showingRetained
           ? (data.refreshing === true
             ? "Refreshing latest quotes. Showing last stored average and quotes until fresh quotes arrive."
@@ -157,233 +143,24 @@
       if (!names.length) el.sources.append(node("p", "empty-state", "No provider quotes available. Retrying automatically."));
       warnings.push(...data.warnings.map(String));
     }
-    // Avoid repeated live-region announcements; only the badge is live.
     el.warnings.replaceChildren(...(warnings.length ? warnings : ["None"]).map(text => node("li", "", text)));
   }
 
-  function receivePrice(data, request, requestedAt) {
-    // Startup presence and the independent GET worker can overlap on resume.
-    // An earlier request must not replace a later request's accepted report.
-    if (request < appliedPriceRequest) return;
+  function applyPrice(data, ageAnchor) {
     validate(data);
-    appliedPriceRequest = request;
-    // An unavailable response cannot erase previously received quotes.
     if (data.status === "UNAVAILABLE" && lastData?.sources.length) {
       priceError = "Price service unavailable; retained quotes may be out of date.";
     } else {
       lastData = data;
       receivedAt = performance.now();
-      ageStartedAt = requestedAt;
+      ageStartedAt = ageAnchor;
       priceError = "";
-      if (data.sources.length > 0) coldRetries = 0;
     }
   }
 
-  async function poll(kind, includePrice = false) {
-    const worker = workers[kind];
-    if (!running || worker.busy) return;
-    clearTimeout(worker.timer);
-    worker.timer = null;
-    worker.busy = true;
-    const owner = generation;
-    const requestedAt = performance.now();
-    const priceRequest = kind === "price" || includePrice ? ++nextPriceRequest : null;
-    const controller = new AbortController();
-    worker.controller = controller;
-    const deadline = setTimeout(() => controller.abort(), worker.timeout);
-    let startupPriceDelay = null;
-    let failed = false;
-    try {
-      const response = await fetch(kind === "price" ? "/api/price" : "/api/presence", kind === "price"
-        ? { signal: controller.signal, cache: "no-store" }
-        : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session_id: sessionId, active: true, ...(includePrice ? { include_price: true } : {}) }), signal: controller.signal });
-      if (kind === "presence") {
-        if (!response.ok) throw new Error("Heartbeat rejected");
-        // Consume the body within the same deadline so slow bodies cannot leak requests.
-        const body = await response.text();
-        if (running && owner === generation) {
-          presenceError = "";
-          if (includePrice) {
-            // Older servers omit price; fall back to the normal bounded GET.
-            const data = JSON.parse(body);
-            if (data.price) {
-              try {
-                receivePrice(data.price, priceRequest, requestedAt);
-                startupPriceDelay = data.price.refreshing === true
-                  ? (data.price.sources.length === 0 ? nextColdDelay() : 1000)
-                  : 5000;
-              } catch {
-                if (priceRequest >= appliedPriceRequest) priceError = "Startup price unavailable. Retrying automatically.";
-              }
-            }
-          }
-        }
-      } else {
-        if (!response.ok && response.status !== 503) throw new Error("Price request rejected");
-        const data = validate(await response.json());
-        if (response.status === 503 && data.status !== "UNAVAILABLE") throw new Error("Invalid unavailable response");
-        if (running && owner === generation) {
-          receivePrice(data, priceRequest, requestedAt);
-        }
-      }
-    } catch {
-      failed = true;
-      if (running && owner === generation) {
-        if (kind === "presence") presenceError = "Viewer heartbeat unavailable. Retrying automatically.";
-        else if (priceRequest >= appliedPriceRequest) priceError = "Price update unavailable; retained quotes may be out of date. Retrying automatically.";
-      }
-    } finally {
-      // Header-only rejection still owns a live response body. Cancel it before
-      // releasing this worker, including when no body was needed or consumed.
-      controller.abort();
-      clearTimeout(deadline);
-      worker.controller = null;
-      worker.busy = false;
-      if (running) {
-        render();
-        const nextDelay = owner !== generation ? 0
-          : failed ? retryJitterMs()
-          : kind === "price" && !priceError && lastData?.refreshing === true && lastData.coverage.fresh_source_count === 0
-            ? (lastData.sources.length === 0 ? nextColdDelay() : 1000)
-          : 5000;
-        worker.timer = setTimeout(() => poll(kind), nextDelay);
-      }
-    }
-    return startupPriceDelay;
-  }
-
-  function inactivePresence() {
-    if (!sessionId || inactiveController) return;
-    const payload = JSON.stringify({ session_id: sessionId, active: false });
-    try {
-      if (typeof navigator.sendBeacon === "function" && navigator.sendBeacon("/api/presence", new Blob([payload], { type: "application/json" }))) return;
-    } catch { /* A rejected beacon uses a bounded keepalive request. */ }
-    const controller = new AbortController();
-    inactiveController = controller;
-    const deadline = setTimeout(() => controller.abort(), 3000);
-    fetch("/api/presence", { method: "POST", headers: { "Content-Type": "application/json" }, body: payload, keepalive: true, signal: controller.signal })
-      .catch(() => {}).finally(() => {
-        // Delivery needs only headers, so do not leave an unread body running.
-        controller.abort();
-        clearTimeout(deadline);
-        inactiveController = null;
-      });
-  }
-
-  function start() {
-    document.documentElement.classList.toggle("page-hidden", document.hidden);
-    if (running || document.hidden || !sessionId) return;
-    running = true;
-    generation++;
-    render();
-    const owner = generation;
-    // Registration returns the cached price without a second network round trip.
-    // Subsequent heartbeats and prices keep independent, nonoverlapping loops.
-    poll("presence", true).then(delay => {
-      if (!running || owner !== generation || workers.price.busy || workers.price.timer !== null) return;
-      if (delay == null) poll("price");
-      else workers.price.timer = setTimeout(() => poll("price"), delay);
-    });
-    ageTimer = setInterval(render, 1000);
-  }
-
-  function stop() {
-    document.documentElement.classList.add("page-hidden");
-    if (!running) return;
-    running = false;
-    coldRetries = 0;
-    generation++;
-    clearInterval(ageTimer);
-    ageTimer = null;
-    for (const worker of Object.values(workers)) {
-      clearTimeout(worker.timer);
-      worker.timer = null;
-      worker.controller?.abort();
-    }
-    inactivePresence();
-    status("IDLE");
-    el.note.textContent = "Tracking paused while this page is hidden. Quotes will be checked when you return.";
-  }
-
-  try {
-    const bootEl = document.getElementById("initial-state");
-    if (bootEl?.textContent) {
-      const boot = JSON.parse(bootEl.textContent);
-      if (boot?.price) {
-        try { receivePrice(boot.price, 0, performance.now()); } catch { /* Wait for live fetch. */ }
-      }
-    }
-  } catch { /* Ignore malformed SSR state. */ }
-
-  try {
-    if (typeof fetch !== "function" || typeof AbortController !== "function") throw new Error("Bounded requests unavailable");
-    sessionId = createSession();
-    document.addEventListener("visibilitychange", () => document.hidden ? stop() : start());
-    window.addEventListener("pagehide", stop);
-    window.addEventListener("pageshow", start);
-    if (document.hidden) {
-      document.documentElement.classList.add("page-hidden");
-      status("IDLE");
-      el.note.textContent = "Open this tab to start price tracking.";
-    } else start();
-  } catch {
-    status("UNSUPPORTED");
-    el.avg.textContent = "Unavailable";
-    el.note.textContent = "This browser cannot safely track a viewer session. Use a browser with secure random IDs, fetch, and AbortController support.";
-  }
-})();
-
-(() => {
-  "use strict";
-  const feedWindow = document.getElementById("feed-window");
-  const feedList = document.getElementById("feed-list");
-  const feedStatus = document.getElementById("feed-status");
-  const feedToggle = document.getElementById("feed-toggle");
-  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
-  let feedPaused = reducedMotion.matches;
-  let feedHovered = false;
-  let lastFeedKey = null;
-  let feedRunning = false;
-  let feedGeneration = 0;
-  let feedRequest = null;
-  let feedNextCheck = 0;
-  let feedTimer = null;
-  let feedBottomSince = null;
   function updateFeedToggle() {
     feedToggle.textContent = feedPaused ? "Resume scrolling" : "Pause scrolling";
     feedToggle.setAttribute("aria-pressed", String(feedPaused));
-  }
-  updateFeedToggle();
-  feedToggle.addEventListener("click", () => { feedPaused = !feedPaused; feedBottomSince = null; updateFeedToggle(); });
-  reducedMotion.addEventListener("change", () => { feedPaused = reducedMotion.matches; feedBottomSince = null; updateFeedToggle(); });
-  feedWindow.addEventListener("mouseenter", () => { feedHovered = true; feedBottomSince = null; });
-  feedWindow.addEventListener("mouseleave", () => { feedHovered = false; });
-  feedWindow.addEventListener("focusin", () => { feedBottomSince = null; });
-  // Manual scrolling pauses motion until explicitly resumed.
-  for (const event of ["wheel", "touchstart", "pointerdown", "keydown"]) {
-    feedWindow.addEventListener(event, () => { feedPaused = true; feedBottomSince = null; updateFeedToggle(); }, { passive: true });
-  }
-  setInterval(() => {
-    if (!feedRunning || feedPaused || feedHovered || document.hidden || feedWindow.matches(":focus-within")
-        || feedWindow.scrollHeight <= feedWindow.clientHeight) {
-      feedBottomSince = null;
-      return;
-    }
-    if (feedWindow.scrollTop + feedWindow.clientHeight >= feedWindow.scrollHeight - 1) {
-      if (feedBottomSince === null) feedBottomSince = performance.now();
-      if (performance.now() - feedBottomSince > 3000) { feedWindow.scrollTop = 0; feedBottomSince = null; }
-    } else {
-      feedBottomSince = null;
-      feedWindow.scrollTop += 1;
-    }
-  }, 50);
-
-  function scheduleFeed() {
-    clearTimeout(feedTimer);
-    feedTimer = null;
-    if (feedRunning && !document.hidden && !feedRequest) {
-      feedTimer = setTimeout(refreshFeed, Math.max(0, feedNextCheck - performance.now()));
-    }
   }
 
   function renderFeedItems(items) {
@@ -433,22 +210,158 @@
       : "Bitcoin.com · RSS · Updates every 5 minutes";
   }
 
-  async function refreshFeed() {
-    if (!feedRunning || document.hidden || feedRequest) return;
-    if (performance.now() < feedNextCheck) { scheduleFeed(); return; }
-    clearTimeout(feedTimer);
-    feedTimer = null;
-    const owner = feedGeneration;
-    const current = () => feedRunning && !document.hidden && owner === feedGeneration;
-    const request = { controller: null, deadline: null };
-    feedRequest = request;
+  function applyNewsObject(data) {
+    if (data && renderFeedItems(data.items)) {
+      applyFeedStatus(data);
+    } else if (data?.refreshing) {
+      feedStatus.textContent = lastFeedKey
+        ? "Bitcoin.com · Refreshing cached headlines"
+        : "Bitcoin.com · Refreshing cached headlines";
+    } else {
+      feedStatus.textContent = lastFeedKey
+        ? "Bitcoin.com · Showing previous headlines — retrying in 5 minutes"
+        : "Bitcoin news temporarily unavailable — retrying in 5 minutes";
+    }
+  }
+
+  function clearStreamTimers() {
+    clearTimeout(connectTimer);
+    connectTimer = null;
+    clearTimeout(watchdogTimer);
+    watchdogTimer = null;
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+
+  function failStream(es, owner) {
+    es.close();
+    if (stream === es) stream = null;
+    clearStreamTimers();
+    if (!running || document.hidden || owner !== generation) return;
+    priceError = "Price stream interrupted; retained quotes may be out of date. Retrying automatically.";
+    if (!lastFeedKey) {
+      feedStatus.textContent = "Bitcoin news temporarily unavailable — retrying shortly";
+    }
+    render();
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connectStream();
+    }, retryJitterMs());
+  }
+
+  function connectStream() {
+    if (!running || document.hidden) return;
+    clearStreamTimers();
+    if (stream) {
+      stream.close();
+      stream = null;
+    }
+    const owner = generation;
+    const es = new EventSource("/api/events");
+    stream = es;
+
+    const armWatchdog = () => {
+      clearTimeout(connectTimer);
+      connectTimer = null;
+      clearTimeout(watchdogTimer);
+      watchdogTimer = setTimeout(() => {
+        if (running && owner === generation && stream === es) failStream(es, owner);
+      }, 35000);
+    };
+
+    connectTimer = setTimeout(() => {
+      if (running && owner === generation && stream === es) failStream(es, owner);
+    }, 8000);
+
+    es.addEventListener("open", () => {
+      if (!running || document.hidden || owner !== generation || stream !== es) {
+        es.close();
+        return;
+      }
+      armWatchdog();
+    });
+    es.addEventListener("ping", () => {
+      if (!running || document.hidden || owner !== generation || stream !== es) return;
+      armWatchdog();
+    });
+    es.addEventListener("price", event => {
+      if (!running || document.hidden || owner !== generation || stream !== es) return;
+      armWatchdog();
+      try {
+        applyPrice(JSON.parse(event.data), performance.now());
+        render();
+      } catch {
+        failStream(es, owner);
+      }
+    });
+    es.addEventListener("news", event => {
+      if (!running || document.hidden || owner !== generation || stream !== es) return;
+      armWatchdog();
+      try {
+        applyNewsObject(JSON.parse(event.data));
+      } catch {
+        applyNewsObject(null);
+      }
+    });
+    es.addEventListener("error", () => {
+      if (stream !== es) return;
+      failStream(es, owner);
+    });
+  }
+
+  async function pollFallbackPrice() {
+    const worker = fallback.price;
+    if (!running || document.hidden || worker.busy) return;
+    clearTimeout(worker.timer);
+    worker.timer = null;
+    worker.busy = true;
+    const owner = generation;
+    const requestedAt = performance.now();
+    const controller = new AbortController();
+    worker.controller = controller;
+    const deadline = setTimeout(() => controller.abort(), 8000);
+    let failed = false;
+    try {
+      const response = await fetch("/api/price", { signal: controller.signal, cache: "no-store" });
+      if (!response.ok && response.status !== 503) throw new Error("Price request rejected");
+      const data = validate(await response.json());
+      if (response.status === 503 && data.status !== "UNAVAILABLE") throw new Error("Invalid unavailable response");
+      if (running && !document.hidden && owner === generation) applyPrice(data, requestedAt);
+    } catch {
+      failed = true;
+      if (running && !document.hidden && owner === generation) {
+        priceError = "Price update unavailable; retained quotes may be out of date. Retrying automatically.";
+      }
+    } finally {
+      controller.abort();
+      clearTimeout(deadline);
+      worker.controller = null;
+      worker.busy = false;
+      if (running && !document.hidden) {
+        render();
+        worker.timer = setTimeout(pollFallbackPrice, owner !== generation ? 0 : failed ? retryJitterMs() : 5000);
+      }
+    }
+  }
+
+  async function pollFallbackNews() {
+    const worker = fallback.news;
+    if (!running || document.hidden || worker.busy) return;
+    if (performance.now() < worker.nextCheck) {
+      clearTimeout(worker.timer);
+      worker.timer = setTimeout(pollFallbackNews, Math.max(0, worker.nextCheck - performance.now()));
+      return;
+    }
+    clearTimeout(worker.timer);
+    worker.timer = null;
+    worker.busy = true;
+    const owner = generation;
+    const controller = new AbortController();
+    worker.controller = controller;
+    const deadline = setTimeout(() => controller.abort(), 15000);
     let retryDelay = 300000;
     try {
-      request.controller = new AbortController();
-      request.deadline = setTimeout(() => request.controller.abort(), 15000);
-      const response = await fetch("/api/news", { signal: request.controller.signal });
-      if (!current()) return;
-      if (request.controller.signal.aborted) throw new Error("RSS request timed out");
+      const response = await fetch("/api/news", { signal: controller.signal });
       const retryAfter = Number(response.headers.get("Retry-After"));
       if ((response.status === 429 || response.status === 503 || response.ok)
           && Number.isFinite(retryAfter) && retryAfter > 0) {
@@ -456,62 +369,124 @@
       }
       if (!response.ok) throw new Error("RSS unavailable");
       const data = await response.json();
-      if (!current()) return;
-      if (request.controller.signal.aborted) throw new Error("RSS request timed out");
-      if (data.refreshing) retryDelay = 2000;
-      if (!renderFeedItems(data.items)) throw new Error("No headlines");
-      applyFeedStatus(data);
+      if (running && !document.hidden && owner === generation) {
+        if (data.refreshing) retryDelay = 2000;
+        if (!renderFeedItems(data.items)) throw new Error("No headlines");
+        applyFeedStatus(data);
+      }
     } catch {
-      if (!current()) return;
-      const retry = retryDelay < 300000 ? "retrying shortly" : "retrying in 5 minutes";
-      feedStatus.textContent = lastFeedKey
-        ? `Bitcoin.com · Showing previous headlines — ${retry}`
-        : `Bitcoin news temporarily unavailable — ${retry}`;
+      if (running && !document.hidden && owner === generation) {
+        const retry = retryDelay < 300000 ? "retrying shortly" : "retrying in 5 minutes";
+        feedStatus.textContent = lastFeedKey
+          ? `Bitcoin.com · Showing previous headlines — ${retry}`
+          : `Bitcoin news temporarily unavailable — ${retry}`;
+      }
     } finally {
-      request.controller?.abort();
-      clearTimeout(request.deadline);
-      feedRequest = null;
-      // A cancelled visibility period must not replace the current retry time.
-      if (current()) feedNextCheck = performance.now() + retryDelay;
-      scheduleFeed();
+      controller.abort();
+      clearTimeout(deadline);
+      worker.controller = null;
+      worker.busy = false;
+      if (running && !document.hidden && owner === generation) {
+        worker.nextCheck = performance.now() + retryDelay;
+      }
+      if (running && !document.hidden && !worker.busy) {
+        worker.timer = setTimeout(pollFallbackNews, Math.max(0, worker.nextCheck - performance.now()));
+      }
     }
   }
 
-  function startFeed() {
-    if (feedRunning || document.hidden) return;
-    feedRunning = true;
-    feedGeneration++;
-    refreshFeed();
+  function start() {
+    document.documentElement.classList.toggle("page-hidden", document.hidden);
+    if (running || document.hidden) return;
+    running = true;
+    generation++;
+    render();
+    if (hasSse) {
+      connectStream();
+    } else {
+      pollFallbackPrice();
+      pollFallbackNews();
+    }
+    ageTimer = setInterval(render, 1000);
   }
 
-  function stopFeed() {
-    if (!feedRunning) return;
-    feedRunning = false;
+  function stop() {
+    document.documentElement.classList.add("page-hidden");
+    if (!running) return;
+    running = false;
     feedBottomSince = null;
-    feedGeneration++;
-    clearTimeout(feedTimer);
-    feedTimer = null;
-    clearTimeout(feedRequest?.deadline);
-    // Retain ownership until settlement so rapid restarts cannot overlap work.
-    feedRequest?.controller?.abort();
+    generation++;
+    clearInterval(ageTimer);
+    ageTimer = null;
+    clearStreamTimers();
+    if (stream) {
+      stream.close();
+      stream = null;
+    }
+    for (const worker of Object.values(fallback)) {
+      clearTimeout(worker.timer);
+      worker.timer = null;
+      worker.controller?.abort();
+    }
+    status("IDLE");
+    el.note.textContent = "Tracking paused while this page is hidden. Quotes will be checked when you return.";
   }
+
+  updateFeedToggle();
+  feedToggle.addEventListener("click", () => { feedPaused = !feedPaused; feedBottomSince = null; updateFeedToggle(); });
+  reducedMotion.addEventListener("change", () => { feedPaused = reducedMotion.matches; feedBottomSince = null; updateFeedToggle(); });
+  feedWindow.addEventListener("mouseenter", () => { feedHovered = true; feedBottomSince = null; });
+  feedWindow.addEventListener("mouseleave", () => { feedHovered = false; });
+  feedWindow.addEventListener("focusin", () => { feedBottomSince = null; });
+  for (const event of ["wheel", "touchstart", "pointerdown", "keydown"]) {
+    feedWindow.addEventListener(event, () => { feedPaused = true; feedBottomSince = null; updateFeedToggle(); }, { passive: true });
+  }
+  setInterval(() => {
+    if (!running || feedPaused || feedHovered || document.hidden || feedWindow.matches(":focus-within")
+        || feedWindow.scrollHeight <= feedWindow.clientHeight) {
+      feedBottomSince = null;
+      return;
+    }
+    if (feedWindow.scrollTop + feedWindow.clientHeight >= feedWindow.scrollHeight - 1) {
+      if (feedBottomSince === null) feedBottomSince = performance.now();
+      if (performance.now() - feedBottomSince > 3000) { feedWindow.scrollTop = 0; feedBottomSince = null; }
+    } else {
+      feedBottomSince = null;
+      feedWindow.scrollTop += 1;
+    }
+  }, 50);
 
   try {
     const bootEl = document.getElementById("initial-state");
     if (bootEl?.textContent) {
       const boot = JSON.parse(bootEl.textContent);
+      if (boot?.price) {
+        try { applyPrice(boot.price, performance.now()); } catch { /* Wait for live stream. */ }
+      }
       if (boot?.news?.items && renderFeedItems(boot.news.items)) {
         applyFeedStatus(boot.news);
         if (!boot.news.stale && !boot.news.refreshing) {
-          feedNextCheck = performance.now() + 300000;
+          fallback.news.nextCheck = performance.now() + 300000;
         }
       }
     }
-  } catch { /* Fall back to /api/news fetch. */ }
+  } catch { /* Ignore malformed SSR state. */ }
 
-  document.addEventListener("visibilitychange", () => document.hidden ? stopFeed() : startFeed());
-  window.addEventListener("pagehide", stopFeed);
-  window.addEventListener("pageshow", startFeed);
-  startFeed();
+  if (!hasSse && !hasFetchFallback) {
+    status("UNSUPPORTED");
+    el.avg.textContent = "Unavailable";
+    el.note.textContent = "This browser cannot safely stream or fetch live updates. Use a browser with EventSource or fetch + AbortController support.";
+    return;
+  }
 
+  document.addEventListener("visibilitychange", () => document.hidden ? stop() : start());
+  window.addEventListener("pagehide", stop);
+  window.addEventListener("pageshow", start);
+  if (document.hidden) {
+    document.documentElement.classList.add("page-hidden");
+    status("IDLE");
+    el.note.textContent = "Open this tab to start price tracking.";
+  } else {
+    start();
+  }
 })();

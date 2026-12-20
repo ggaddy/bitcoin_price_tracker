@@ -24,18 +24,14 @@ fails a guard leaves the machine unchanged.
 | --- | --- | --- |
 | TCP connection | Connection-pool semaphore permit in its `JoinSet` task | Accept through completion, header/lifetime timeout or forced drain |
 | HTTP admission | Route-group semaphore permit | Handler execution under a 20s route deadline |
-| Viewer membership | `Presence.viewers` `std::sync::Mutex` + periodic `pod_presence` Raft sync | Last heartbeat through age **15s inclusive**, monotonic local time + 10s Raft pod lease |
+| Viewer membership | `Presence.inner` `std::sync::Mutex` (RAII `StreamPresenceGuard` count + TTL map) + periodic `pod_presence` Raft sync | Open SSE socket lifetime (or 15s TTL heartbeat) + 10s Raft pod lease |
 | Activation epoch | `Presence.generation` atomic, incremented under viewer mutex | Process-local; empty-to-active admission only |
-| Published state & price/news refresh | Single-writer `StateActor` (`mpsc` commands + `tokio::sync::watch` `Arc<PublishedState>`) + Raft `refresh_leases` | Lock-free `watch` reads; single-flight local + Raft-leased refresh across replicas |
+| Published state & price/news refresh | Single-writer `StateActor` (`mpsc` commands + `tokio::sync::watch` `Arc<PublishedState>`) + Raft `refresh_leases` | Lock-free `watch` reads & SSE pushes; single-flight local + Raft-leased refresh across replicas |
 | Provider retries | `RefreshCoordinator` owned exclusively by `StateActor` | Monotonic attempt/eligibility deadlines; HTTP dates converted once at completion |
 | Quotes and provider health | `rqlite` `/db/request?transaction` write batches and `level=weak` (with `level=none` quorum-loss fallback) read batches | Durable across Raft cluster; observation, attempt-start and persistence Unix times have separate meanings |
-| News cache | `PublishedNews` inside `StateActor` (`watch` read path + `rqlite` `news_cache` persistence) | Monotonic completion time, 5m interval, and a 12s task deadline |
-| Price browser workers | `busy`, controller, timer, visibility generation | One unsettled request per kind; 3s presence / 8s price deadlines |
-| Browser report publication | Request sequence shared by startup presence and price GET | Earlier-issued responses cannot replace a later-issued accepted report |
-| Browser response transport | Each request's controller, through body consumption or terminal cancellation | Headers alone do not end body transfer; all terminal paths abort remaining transport |
-| Inactive presence fallback | One `inactiveController` per document | Three-second deadline; retained across visibility generations until settlement |
-| Browser quote age | Report's request-start anchor in `performance.now()` | Conservatively includes transit and body-consumption time; receipt time separately anchors connection messages |
-| Browser news retry / scroll dwell | `performance.now()` and bounded timers | Retry time survives hidden periods; bottom dwell resets whenever motion is interrupted |
+| News cache | `PublishedNews` inside `StateActor` (`watch` read/SSE path + `rqlite` `news_cache` persistence) | Monotonic completion time, 5m interval, and a 12s task deadline |
+| Browser SSE stream & fallback | Single `EventSource('/api/events')` per visible tab (or bounded `fetch` fallback when `EventSource` is absent), visibility `generation` | 8s connect deadline, 35s `event: ping` watchdog, 1s–5s jittered reconnect, immediate `es.close()` on hide/`pagehide` |
+| Browser quote age & scroll dwell | Push-receipt anchor in `performance.now()` + 1s local render tick; 50ms RSS scroll timer | Monotonically ages quotes locally between pushes; 3s bottom dwell resets whenever motion is interrupted |
 
 Multiple stateless replicas may share one `rqlite` Raft cluster (`RQLITE_URL`).
 Rate budgets, local viewer maps, and provider backoff remain per-pod, while

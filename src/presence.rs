@@ -7,13 +7,33 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio::sync::watch;
 
 use crate::{config::VIEWER_TTL_SECONDS, models::PriceResponse, state::AppState};
 
 #[derive(Default)]
+struct PresenceInner {
+    viewers: HashMap<String, Instant>,
+    stream_viewers: usize,
+}
+
 pub(crate) struct Presence {
-    viewers: Mutex<HashMap<String, Instant>>,
+    inner: Mutex<PresenceInner>,
     generation: AtomicU64,
+    change_tx: watch::Sender<u64>,
+    change_seq: AtomicU64,
+}
+
+impl Default for Presence {
+    fn default() -> Self {
+        let (change_tx, _) = watch::channel(0);
+        Self {
+            inner: Mutex::new(PresenceInner::default()),
+            generation: AtomicU64::new(0),
+            change_tx,
+            change_seq: AtomicU64::new(0),
+        }
+    }
 }
 
 impl Presence {
@@ -22,13 +42,71 @@ impl Presence {
     }
 
     pub(crate) fn local_count(&self, now: Instant) -> usize {
-        let mut viewers = self
-            .viewers
+        let mut inner = self
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        prune_inactive_viewers(&mut viewers, now);
-        viewers.len()
+        prune_inactive_viewers(&mut inner.viewers, now);
+        inner.stream_viewers.saturating_add(inner.viewers.len())
     }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {
+        self.change_tx.subscribe()
+    }
+
+    fn notify_local_change(&self) {
+        let next = self.change_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.change_tx.send(next);
+    }
+}
+
+pub(crate) struct StreamPresenceGuard {
+    state: AppState,
+}
+
+impl Drop for StreamPresenceGuard {
+    fn drop(&mut self) {
+        {
+            let mut inner = self
+                .state
+                .presence
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.stream_viewers = inner.stream_viewers.saturating_sub(1);
+        }
+        self.state.presence.notify_local_change();
+        self.state.notify_presence_changed();
+    }
+}
+
+pub(crate) fn admit_stream(state: &AppState) -> Result<StreamPresenceGuard, PresenceError> {
+    let other_pods = state.published_state().other_pods_viewers;
+    {
+        let mut inner = state
+            .presence
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = state.clock.now_monotonic();
+        prune_inactive_viewers(&mut inner.viewers, now);
+        let prev_local = inner.stream_viewers.saturating_add(inner.viewers.len());
+        let cluster_total = prev_local.saturating_add(other_pods);
+        if cluster_total >= state.config.max_viewers {
+            return Err(PresenceError::CapacityReached {
+                active_viewers: cluster_total,
+            });
+        }
+        inner.stream_viewers = inner.stream_viewers.saturating_add(1);
+        if prev_local == 0 {
+            state.presence.generation.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    state.presence.notify_local_change();
+    state.notify_presence_changed();
+    Ok(StreamPresenceGuard {
+        state: state.clone(),
+    })
 }
 
 #[derive(Debug)]
@@ -61,19 +139,19 @@ pub(crate) async fn update_presence(
     }
     let include_price = payload.active && payload.include_price;
     let other_pods = state.published_state().other_pods_viewers;
-    let (active_viewers, boundary_crossed) = {
-        let mut viewers = state
+    let (active_viewers, count_changed) = {
+        let mut inner = state
             .presence
-            .viewers
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Sample time after admission to the critical section.
         let now = state.clock.now_monotonic();
-        prune_inactive_viewers(&mut viewers, now);
-        let previously_empty = viewers.is_empty();
-        let cluster_total = viewers.len().saturating_add(other_pods);
+        prune_inactive_viewers(&mut inner.viewers, now);
+        let prev_local = inner.stream_viewers.saturating_add(inner.viewers.len());
+        let cluster_total = prev_local.saturating_add(other_pods);
         if payload.active
-            && !viewers.contains_key(&payload.session_id)
+            && !inner.viewers.contains_key(&payload.session_id)
             && cluster_total >= state.config.max_viewers
         {
             return Err(PresenceError::CapacityReached {
@@ -81,20 +159,21 @@ pub(crate) async fn update_presence(
             });
         }
         if payload.active {
-            viewers.insert(payload.session_id, now);
+            inner.viewers.insert(payload.session_id, now);
         } else {
-            viewers.remove(&payload.session_id);
+            inner.viewers.remove(&payload.session_id);
         }
-        let now_empty = viewers.is_empty();
-        if payload.active && previously_empty && !now_empty {
+        let next_local = inner.stream_viewers.saturating_add(inner.viewers.len());
+        if payload.active && prev_local == 0 && next_local > 0 {
             state.presence.generation.fetch_add(1, Ordering::SeqCst);
         }
         (
-            viewers.len().saturating_add(other_pods),
-            previously_empty != now_empty,
+            next_local.saturating_add(other_pods),
+            prev_local != next_local,
         )
     };
-    if boundary_crossed {
+    if count_changed {
+        state.presence.notify_local_change();
         state.notify_presence_changed();
     }
     // Only admitted active viewers may request a startup price. Release the
@@ -256,7 +335,7 @@ mod tests {
         .await
         .unwrap();
         // Hold the internal viewer mutex directly while verifying time isn't sampled before lock.
-        let held = state.presence.viewers.lock().unwrap();
+        let held = state.presence.inner.lock().unwrap();
         let seen = Arc::new(Mutex::new(None));
         let seen_clone = seen.clone();
         let state_clone = state.clone();
@@ -282,5 +361,38 @@ mod tests {
         handle.join().unwrap();
         // Call 2 inside update_presence sampled t=20s after acquiring the lock, pruning viewer-a.
         assert_eq!(*seen.lock().unwrap(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn stream_presence_guard_enforces_capacity_and_releases_on_drop() {
+        let mut app = crate::test_support::TestApp::new().await;
+        app.configure(crate::config::RuntimeConfig {
+            max_viewers: 2,
+            ..Default::default()
+        });
+        assert_eq!(active_viewer_count(&app.state), 0);
+        assert_eq!(app.state.presence.generation(), 0);
+
+        let guard1 = super::admit_stream(&app.state).unwrap();
+        assert_eq!(active_viewer_count(&app.state), 1);
+        assert_eq!(app.state.presence.generation(), 1);
+
+        let guard2 = super::admit_stream(&app.state).unwrap();
+        assert_eq!(active_viewer_count(&app.state), 2);
+        assert_eq!(app.state.presence.generation(), 1);
+
+        assert!(matches!(
+            super::admit_stream(&app.state),
+            Err(PresenceError::CapacityReached { active_viewers: 2 })
+        ));
+
+        drop(guard1);
+        assert_eq!(active_viewer_count(&app.state), 1);
+        drop(guard2);
+        assert_eq!(active_viewer_count(&app.state), 0);
+
+        let _guard3 = super::admit_stream(&app.state).unwrap();
+        assert_eq!(active_viewer_count(&app.state), 1);
+        assert_eq!(app.state.presence.generation(), 2);
     }
 }

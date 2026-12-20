@@ -118,14 +118,16 @@ with the offending variable name.
 
 ### Request budgets and connection bounds
 
-- **Viewer admission:** Expired viewers (TTL 15s) are pruned before admission.
-  At `MAX_VIEWERS`, existing heartbeats and removals still succeed; new viewers
-  receive HTTP `429` with `Retry-After: 15`.
+- **Viewer admission:** Open `GET /api/events` SSE streams hold an RAII
+  `StreamPresenceGuard` for their socket lifetime (closing immediately on tab
+  hide, client disconnect, or graceful server shutdown), sharing `MAX_VIEWERS`
+  with TTL-pruned `POST /api/presence` sessions (TTL 15s). At `MAX_VIEWERS`, new
+  SSE streams and new sessions receive HTTP `429` with `Retry-After: 15`.
 - **Route groups ([src/limits.rs](../src/limits.rs)):** `/api/price`,
-  `/api/presence`, `/api/news`, `/health` + `/ready`, and UI/assets (`/`, `/assets/*`) each
+  `/api/events` + `/api/presence`, `/api/news`, `/health` + `/ready`, and UI/assets (`/`, `/assets/*`) each
   have independent token buckets (burst up to 1 second's allowance) and
   concurrency semaphores:
-  - `/api/price`, `/api/presence`, assets: `REQUESTS_PER_SECOND`, `REQUEST_CONCURRENCY`
+  - `/api/price`, `/api/events` + `/api/presence`, assets: `REQUESTS_PER_SECOND`, `REQUEST_CONCURRENCY`
   - `/api/news`: `REQUESTS_PER_SECOND`, concurrency capped at `min(REQUEST_CONCURRENCY, 8)`
   - `/health` and `/ready`: shared `10` req/s and `4` concurrent handlers
   - Rate exhaustion returns `429` with `Retry-After: 1`; concurrency exhaustion

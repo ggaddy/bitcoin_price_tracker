@@ -72,7 +72,7 @@ remain per-pod. Kubernetes manifests and rollout evidence live in the separate
 | Area | Source |
 | --- | --- |
 | Startup, configuration, `StateActor` + `watch` snapshots | `src/main.rs`, `src/config.rs`, `src/state.rs` |
-| Routes and viewer admission | `src/handlers.rs`, `src/presence.rs` |
+| Routes, SSE `/api/events`, and RAII viewer admission | `src/handlers.rs`, `src/presence.rs` |
 | Provider adapters, cached prices and refresh coordination/backoff | `src/pricing.rs`, `src/refresh.rs` |
 | `rqlite` Raft transactions/leases, models, freshness/aggregates | `src/rqlite.rs`, `src/models.rs`, `src/freshness.rs` |
 | Connection/request limits and shutdown | `src/lifecycle.rs`, `src/limits.rs` |

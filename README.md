@@ -35,15 +35,18 @@ Open `http://localhost:3000` in a visible browser tab.
   Coinbase (`spot`), Kraken (`last_trade`), and Gemini (`bid`) quotes. Only
   configured providers with observation ages under 90 seconds contribute to
   `average_price` and `spread`.
-- **Single-writer `StateActor` + `tokio::sync::watch` read path:** Visible tabs
-  generate an in-memory session ID and send `POST /api/presence` heartbeats
-  every 5 seconds (15s TTL; hidden tabs pause and send inactive presence). Price
-  and RSS reads clone an immutable `Arc<PublishedState>` snapshot over
-  `tokio::sync::watch` without waiting for `rqlite` or upstream HTTP I/O; one
-  background refresh runs at a time (coordinated locally by `StateActor` and
-  cluster-wide by `rqlite` `refresh_leases`), gated to at most once every 10
-  seconds with per-provider exponential backoff (`10s` → `300s`, honoring longer
-  `Retry-After` hints).
+- **Server-Sent Events (`GET /api/events`) + `StateActor` `tokio::sync::watch`:**
+  Visible tabs open a single persistent `EventSource('/api/events')` stream
+  (closed immediately when hidden; reconnected with `1s–5s` jitter on error,
+  falling back to `GET /api/price` + `GET /api/news` only if `EventSource` is
+  unavailable). An RAII `StreamPresenceGuard` on the open SSE stream tracks
+  active viewers without `POST /api/presence` heartbeat timers. Price and RSS
+  updates stream directly from immutable `Arc<PublishedState>` snapshots over
+  `tokio::sync::watch` (`15s` `event: ping` frames, `0` database/upstream lock
+  contention on reads); one background refresh runs at a time (coordinated
+  locally by `StateActor` and cluster-wide by `rqlite` `refresh_leases`), gated
+  to at most once every 10 seconds with per-provider exponential backoff
+  (`10s` → `300s`, honoring longer `Retry-After` hints).
 - **Server-rendered initial shell and isolated RSS feed:** `GET /` injects the
   latest cached price and headlines directly into HTML under strict CSP with
   content-hashed immutable `/assets/dashboard.<hash>.{css,js}` bundles and
@@ -65,18 +68,17 @@ With `rqlite` and the server running locally:
 ```bash
 curl http://localhost:3000/health
 curl http://localhost:3000/ready
+curl -N --max-time 2 http://localhost:3000/api/events
 curl http://localhost:3000/api/price
 curl http://localhost:3000/api/news
-curl -X POST http://localhost:3000/api/presence -H 'Content-Type: application/json' \
-  -d '{"session_id":"example-tab","active":true,"include_price":true}'
-curl -X POST http://localhost:3000/api/presence -H 'Content-Type: application/json' \
-  -d '{"session_id":"example-tab","active":false}'
 ```
 
-The active presence request admits a viewer (expiring after 15 seconds) and
-returns the evaluated cached `price` object inline while any needed refresh runs
-in the background; the inactive request removes that session. See
-[docs/source-contract.md](docs/source-contract.md) for the full wire contract.
+`GET /api/events` admits a live SSE viewer (released automatically when the
+stream closes) and immediately emits `event: price` and `event: news` frames
+followed by live updates and `15s` `event: ping` heartbeats; `GET /api/price`,
+`GET /api/news`, and `POST /api/presence` remain available for SSR, CLI probes,
+and non-SSE fallback. See [docs/source-contract.md](docs/source-contract.md) for
+the full wire contract.
 
 ## Documentation
 
