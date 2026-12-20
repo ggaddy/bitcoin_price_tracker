@@ -59,24 +59,16 @@ protect the maintainer account and `DOCKERHUB_TOKEN` secret.
 
 ## Runtime advisory policy
 
-Authoritative exception matchers and the enforced review deadline live in
-[.grype.yaml](.grype.yaml).
+Authoritative exception configuration lives in [.grype.yaml](.grype.yaml) and
+is enforced by [scripts/check_image_exceptions.py](scripts/check_image_exceptions.py)
+in CI and release workflows.
 
-- **Current review deadline:** before **2027-01-18** (enforced by
-  [scripts/check_image_exceptions.py](scripts/check_image_exceptions.py) in CI
-  and release workflows).
-- **Owner:** repository maintainer `ggaddy`.
-- **Next review tracking:** Beads `bitcoin_price_tracker-wvo`.
-- **Latest review evidence:**
-  [December 18, 2026 dependency refresh and exception renewal](docs/security/review-history.md#december-18-2026-dependency-refresh-and-exception-renewal)
-  and [exception-renewal-2026-12-18.json](docs/security/exception-renewal-2026-12-18.json),
-  followed by the Slice 3 migration from bundled `rusqlite`/Debian distroless
-  `cc` to `rqlite` and a static musl `FROM scratch` runtime image.
+### Active runtime image exceptions
 
-### Active candidate runtime image exceptions
-
-**None (`0`).** The candidate `FROM scratch` image contains zero Debian binary
-packages and zero dynamically linked shared libraries.
+**None (`ignore: []`).** Both candidate and `v3.0.0+` published `FROM scratch`
+images contain zero Debian binary packages and zero dynamically linked shared
+libraries, retiring all twelve prior Debian `libc6` / `gcc-14-base` /
+`libgcc-s1` applicability and transitional matchers (`bitcoin_price_tracker-wvo`).
 [scripts/verify_runtime.py](scripts/verify_runtime.py) and
 [scripts/verify_runtime_network.py](scripts/verify_runtime_network.py) inspect
 the exact candidate image filesystem and ELF headers to enforce:
@@ -88,18 +80,13 @@ the exact candidate image filesystem and ELF headers to enforce:
   entries, no `/bin/sh`, non-root `10001:10001` execution, and `LANG=C` /
   `LC_ALL=C`.
 
-### Transitional published-image matchers
-
-Six exact-version Debian 13 matchers (`CVE-2026-146837` and `CVE-2026-146838`
-on `libc6` `2.41-12+deb13u6`; `CVE-2026-95619` and `CVE-2026-102010` on
-`gcc-14-base` and `libgcc-s1` `14.2.0-19`) remain in [.grype.yaml](.grype.yaml)
-**strictly as transitional coverage for weekly scheduled `published-image` scans
-of still-published `v2.11.1` (`agaddy/bitcoin_price_tracker:latest`)** until the
-first static `FROM scratch` release tag replaces `latest`
-(`bitcoin_price_tracker-wvo`). Earlier `v2.11.0` (`2.41-12+deb13u4`) matchers
-were retired after `v2.11.1` replaced `v2.11.0` on `latest`. Once the static
-`FROM scratch` release is published to `latest`, retire all six remaining
-transitional Debian matchers so `.grype.yaml` holds zero ignore entries.
+If an applicability exception is ever required in [.grype.yaml](.grype.yaml),
+pin the exact CVE, package name, version, and package type while keeping
+`show-suppressed: true` and the `high` failure cutoff, add a
+`# Review by: YYYY-MM-DD` deadline enforced by
+[scripts/check_image_exceptions.py](scripts/check_image_exceptions.py), and
+document the exposure analysis and removal tracking issue here and in
+[docs/security/review-history.md](docs/security/review-history.md).
 
 ## Application containment
 

@@ -1,42 +1,8 @@
-# AUD-07: package/version-scoped exposure review in SECURITY.md.
-# Full review: 2026-12-20 America/Chicago; SECURITY.md / bitcoin_price_tracker-wvo.
-# Review by: 2027-01-18
-# Candidate runtime image is now a static x86_64-unknown-linux-musl FROM scratch
-# image containing zero Debian packages and zero dynamic .so libraries (0 active
-# candidate exceptions; enforced by scripts/verify_runtime.py).
-# Transitional exact-version matchers remain below strictly for scheduled weekly
-# scans of still-published v2.11.1 (agaddy/bitcoin_price_tracker:latest) until the
-# first static FROM scratch release replaces latest.
+# AUD-07: runtime image advisory policy in SECURITY.md.
+# Both candidate and v3.0.0+ published runtime images are static
+# x86_64-unknown-linux-musl FROM scratch images containing zero OS .deb
+# packages and zero dynamic .so shared libraries (0 active exceptions).
+# If an applicability exception is ever added to ignore:, record a
+# `# Review by: YYYY-MM-DD` deadline here and rationale in SECURITY.md.
 show-suppressed: true
-ignore:
-  # Transitional exact-version matchers for still-published v2.11.1 (deb13u6).
-  - vulnerability: CVE-2026-146837
-    package:
-      name: '^libc6$'
-      version: 2.41-12+deb13u6
-      type: deb
-  - vulnerability: CVE-2026-146838
-    package:
-      name: '^libc6$'
-      version: 2.41-12+deb13u6
-      type: deb
-  - vulnerability: CVE-2026-95619
-    package:
-      name: gcc-14-base
-      version: 14.2.0-19
-      type: deb
-  - vulnerability: CVE-2026-95619
-    package:
-      name: libgcc-s1
-      version: 14.2.0-19
-      type: deb
-  - vulnerability: CVE-2026-102010
-    package:
-      name: gcc-14-base
-      version: 14.2.0-19
-      type: deb
-  - vulnerability: CVE-2026-102010
-    package:
-      name: libgcc-s1
-      version: 14.2.0-19
-      type: deb
+ignore: []
