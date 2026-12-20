@@ -139,6 +139,7 @@ dependencies = [
  "serde_json",
  "thirtyfour",
  "tokio",
+ "tokio-stream",
  "tower",
  "tracing",
  "tracing-subscriber",

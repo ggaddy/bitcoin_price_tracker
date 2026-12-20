@@ -82,7 +82,7 @@ pub(crate) async fn limit_requests(
     // reads. No client/IP keys, forwarded headers, or unbounded limiter maps.
     let gate = match request.uri().path() {
         "/api/price" => &state.limits.price,
-        "/api/presence" => &state.limits.presence,
+        "/api/presence" | "/api/events" => &state.limits.presence,
         "/health" | "/ready" => &state.limits.health,
         "/api/news" => &state.limits.news,
         _ => &state.limits.assets,

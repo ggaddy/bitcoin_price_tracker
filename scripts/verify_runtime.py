@@ -218,7 +218,22 @@ assert not startup['price']['refreshing'] and not startup['price']['refresh_succ
 assert request('/api/presence', {'session_id':'runtime-startup', 'active':False}) == (200, {'active_viewers':0})
 assert request('/health') == (200, {'status':'ok'})
 assert request('/ready') == (200, {'status':'ok'})
-print('Seeded rqlite quote serving, cached startup registration and pause/resume passed without upstream calls.')
+
+# Verify GET /api/events SSE stream and RAII viewer presence drop on disconnect.
+sse = urllib.request.urlopen(base + '/api/events', timeout=5)
+assert sse.status == 200 and sse.headers.get('Content-Type', '').startswith('text/event-stream')
+lines = [sse.readline().decode() for _ in range(5)]
+joined = ''.join(lines)
+assert 'event: price' in joined and '100150' in joined, joined
+assert 'event: news' in joined, joined
+assert request('/api/price')[1]['active_viewers'] == 1
+sse.close()
+for _ in range(40):
+    if request('/api/price')[1]['active_viewers'] == 0:
+        break
+    import time as _t; _t.sleep(0.05)
+assert request('/api/price')[1]['active_viewers'] == 0
+print('Seeded rqlite quote serving, SSE /api/events RAII presence, cached startup registration and pause/resume passed without upstream calls.')
 ''')
 
     command('stop', '--time', '10', container)

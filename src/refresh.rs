@@ -193,6 +193,70 @@ pub(crate) fn read_cached_price_snapshot(state: &AppState) -> Option<PriceRespon
     })
 }
 
+pub(crate) fn project_published_price(
+    state: &AppState,
+    published: &PublishedState,
+    active_viewers: usize,
+) -> PriceResponse {
+    let response_now = state.clock.now_unix();
+    let stored = published
+        .price_state
+        .clone()
+        .unwrap_or_else(|| Arc::new(StoredPriceState::default()));
+    let fetched_at_unix = stored
+        .snapshot
+        .as_ref()
+        .map_or(0, |snapshot| snapshot.fetched_at_unix);
+    let fetched_age_seconds = stored
+        .snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot_age_seconds(snapshot, response_now));
+    let had_snapshot = stored.snapshot.is_some();
+    let (quotes, mut warnings) = stored.snapshot.as_ref().map_or_else(
+        || {
+            (
+                Vec::new(),
+                vec!["No stored BTC price snapshot is available yet.".to_string()],
+            )
+        },
+        |snapshot| (snapshot.sources.clone(), snapshot.warnings.clone()),
+    );
+    let mut evaluated = evaluate_quotes(quotes, &stored.provider_health, response_now);
+    if !published.last_refresh_errors.is_empty() && evaluated.status == PriceStatus::Live {
+        evaluated.status = PriceStatus::Degraded;
+    }
+    warnings.splice(
+        0..0,
+        published.last_refresh_errors.iter().map(|error| {
+            if had_snapshot {
+                format!("Refresh failed; serving latest stored snapshot: {error}")
+            } else {
+                error.clone()
+            }
+        }),
+    );
+    PriceResponse {
+        symbol: "BTC",
+        currency: "USD",
+        sources: evaluated.sources,
+        provider_health: stored.provider_health.clone(),
+        average_price: evaluated.average_price,
+        spread: evaluated.spread,
+        status: evaluated.status,
+        coverage: evaluated.coverage,
+        source_max_age_seconds: SOURCE_MAX_AGE_SECONDS,
+        evaluated_at_unix: response_now,
+        fetched_at_unix,
+        fetched_age_seconds,
+        warnings,
+        refresh_succeeded: published.last_refresh_succeeded,
+        refreshing: published.price_refreshing,
+        stale: evaluated.status != PriceStatus::Live,
+        active_viewers,
+        refresh_skipped_reason: None,
+    }
+}
+
 pub(crate) async fn trigger_background_refresh(state: &AppState) {
     if state.is_stopping() {
         return;

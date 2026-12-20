@@ -109,6 +109,7 @@ pub(crate) struct AppState {
     published_rx: watch::Receiver<Arc<PublishedState>>,
     actor_tx: mpsc::Sender<ActorCommand>,
     stopping: Arc<AtomicBool>,
+    shutdown_tx: Arc<watch::Sender<bool>>,
 }
 
 impl AppState {
@@ -146,6 +147,7 @@ impl AppState {
         let initial = Arc::new(PublishedState::default());
         let (published_tx, published_rx) = watch::channel(initial);
         let (actor_tx, actor_rx) = mpsc::channel(128);
+        let (shutdown_tx, _) = watch::channel(false);
         let stopping = Arc::new(AtomicBool::new(false));
         let state = Self {
             limits: Arc::new(RequestLimits::new(&config, clock.now_monotonic())),
@@ -158,6 +160,7 @@ impl AppState {
             published_rx,
             actor_tx,
             stopping,
+            shutdown_tx: Arc::new(shutdown_tx),
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let actor_state = state.clone();
@@ -170,13 +173,17 @@ impl AppState {
         self.published_rx.borrow().clone()
     }
 
-    #[allow(dead_code)]
     pub(crate) fn subscribe_state(&self) -> watch::Receiver<Arc<PublishedState>> {
         self.published_rx.clone()
     }
 
+    pub(crate) fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
     pub(crate) fn stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        let _ = self.shutdown_tx.send(true);
     }
 
     pub(crate) fn is_stopping(&self) -> bool {
@@ -645,7 +652,7 @@ async fn run_state_actor(
                 if !model.price_busy
                     && let Some(remote_prices) = price_state
                 {
-                    let should_update = match (&model.price_state, &remote_prices.snapshot) {
+                    let newer_or_initial = match (&model.price_state, &remote_prices.snapshot) {
                         (None, _) => true,
                         (Some(current), Some(remote_snap)) => current
                             .snapshot
@@ -653,14 +660,15 @@ async fn run_state_actor(
                             .is_none_or(|cur| remote_snap.fetched_at_unix >= cur.fetched_at_unix),
                         _ => false,
                     };
-                    if should_update {
+                    if newer_or_initial && model.price_state.as_deref() != Some(&remote_prices) {
                         model.price_state = Some(Arc::new(remote_prices));
                         changed = true;
                     }
                 }
                 if !model.news.refreshing
-                    && model.news.items.is_none()
                     && let Some(record) = news_record
+                    && (model.news.items.as_deref() != Some(&record.items)
+                        || model.news.stale != record.stale)
                 {
                     model.news.items = Some(Arc::new(record.items));
                     model.news.stale = record.stale;

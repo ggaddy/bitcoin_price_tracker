@@ -221,6 +221,16 @@ price work through its commit within the same configured HTTP shutdown budget.
 
 ## Other HTTP routes
 
+- **`GET /api/events`** ([`src/handlers.rs`](../src/handlers.rs),
+  [`src/presence.rs`](../src/presence.rs)): Primary Server-Sent Events
+  (`text/event-stream`, `Cache-Control: no-store`, `X-Accel-Buffering: no`)
+  endpoint consumed by [`src/dashboard.js`](../src/dashboard.js). Admits an RAII
+  `StreamPresenceGuard` against `MAX_VIEWERS` (returning `429` + `Retry-After: 15`
+  at capacity or `503` + `Retry-After: 1` during shutdown), immediately emits
+  `event: price` (`PriceResponse` JSON) and `event: news` (`FeedResponse` JSON),
+  streams subsequent `tokio::sync::watch` state and viewer-count transitions
+  without client polling, emits `event: ping` (`data: 1`) every `15s`, and
+  terminates cleanly on client disconnect or server `SIGTERM`.
 - **`GET /api/news`** ([`src/news.rs`](../src/news.rs)): Serves a
   server-parsed Bitcoin.com RSS cache published over `tokio::sync::watch` and
   persisted to `rqlite`

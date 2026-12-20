@@ -1049,3 +1049,93 @@ async fn index_ssr_renders_cached_price_and_news_safely_with_cf_headers() {
     assert!(!ssr_with_news.contains("BTC </script>"));
     assert!(ssr_with_news.contains(r"BTC \u003c/script\u003e"));
 }
+
+#[tokio::test]
+async fn sse_events_streams_initial_and_live_updates_with_raii_presence_and_clean_shutdown() {
+    let mut app = TestApp::new().await;
+    app.configure(RuntimeConfig {
+        max_viewers: 1,
+        shutdown_seconds: 5,
+        background_refresh: false,
+        ..Default::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop_send, stop_receive) = oneshot::channel();
+    let server = tokio::spawn(crate::lifecycle::serve_tracker_until(
+        listener,
+        app.state.clone(),
+        async {
+            stop_receive.await.unwrap();
+        },
+    ));
+
+    assert_eq!(crate::presence::active_viewer_count(&app.state), 0);
+    assert_eq!(app.upstreams.request_counts(), [0; 4]);
+
+    let client = reqwest::Client::new();
+    let mut sse = client
+        .get(format!("http://{address}/api/events"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse.status(), StatusCode::OK);
+    assert!(
+        sse.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    assert_eq!(sse.headers()["cache-control"], "no-store");
+    assert_eq!(sse.headers()["x-accel-buffering"], "no");
+    assert!(sse.headers().contains_key("content-security-policy"));
+    assert_eq!(crate::presence::active_viewer_count(&app.state), 1);
+
+    // At max_viewers == 1, a second concurrent SSE viewer is rejected with 429 + Retry-After: 15.
+    let overflow = client
+        .get(format!("http://{address}/api/events"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(overflow.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(overflow.headers()["retry-after"], "15");
+
+    // Read SSE chunks until the pushed LIVE price event arrives without polling.
+    let mut buffer = String::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(chunk) = sse.chunk().await.unwrap() {
+            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            if buffer.contains("\"status\":\"LIVE\"") && buffer.contains("event: news") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("SSE stream pushed initial news and live price snapshot");
+    assert!(buffer.contains("event: price"));
+    assert!(buffer.contains("\"average_price\":100150.0"));
+
+    // Dropping the client SSE stream releases the server's StreamPresenceGuard promptly.
+    drop(sse);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while crate::presence::active_viewer_count(&app.state) != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("SSE disconnect released RAII viewer presence guard");
+
+    // Open a fresh SSE stream and verify graceful server shutdown terminates the stream promptly.
+    let mut sse_during_shutdown = client
+        .get(format!("http://{address}/api/events"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_during_shutdown.status(), StatusCode::OK);
+    let _ = sse_during_shutdown.chunk().await.unwrap();
+    stop_send.send(()).unwrap();
+    let shutdown_res = tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .expect("graceful shutdown closed open SSE stream without waiting for 5s deadline");
+    assert!(shutdown_res.unwrap().is_ok());
+}
