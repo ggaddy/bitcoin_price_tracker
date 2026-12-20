@@ -241,11 +241,11 @@ test('cold startup registration retries prices promptly while keeping viewer adm
   assert.equal(await app.page.locator('#avg').evaluate(el => el.classList.contains('hero-price--stale')), false);
   assert.equal(app.prices(), 0);
   const firstRetry = app.page.waitForResponse(response => response.url().endsWith('/api/price'));
-  await tick(app.page, 1100);
+  await tick(app.page, 300);
   await firstRetry;
   assert.equal(app.prices(), 1);
   assert.equal(await app.page.locator('#avg').textContent(), 'Loading...');
-  await tick(app.page, 1100);
+  await tick(app.page, 600);
   await text(app.page, 'status', 'LIVE');
   assert.match(await app.page.locator('#avg').textContent(), /100\u2009150\.00/);
   assert.equal(app.prices(), 2);

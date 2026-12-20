@@ -76,13 +76,16 @@ Kubernetes manifests and rollout evidence belong in the separate
 
 ## Health check and graceful shutdown
 
-- **Health probe:** `GET /health` verifies local SQLite readability without
-  activating viewers, calling providers, or creating a missing database. It
-  returns HTTP `200` `{"status":"ok"}` (even when the database has no quotes
-  yet) or `503` `{"status":"unavailable"}` on read failure.
-- **Container healthcheck:** The image runs `bitcoin_price_tracker --healthcheck`
-  every 30s (6s timeout, 5s start period, 3 retries), probing `/health` over
-  loopback with no `curl` or shell dependency.
+- **Liveness and readiness probes:** `GET /health` verifies HTTP process and
+  accept-loop liveness (`200` `{"status":"ok"}`) without touching storage, so
+  transient database failures never crash-loop a healthy container. `GET /ready`
+  verifies storage readability (without creating a missing database or
+  activating viewers/providers) and returns `503` `{"status":"unavailable"}` on
+  storage read failure or once graceful shutdown has begun.
+- **Container healthchecks:** `bitcoin_price_tracker --healthcheck` and
+  `bitcoin_price_tracker --readycheck` probe `/health` and `/ready`
+  synchronously over loopback via `std::net::TcpStream` before initializing
+  `tracing`, Tokio, or Rustls, requiring no `curl` or shell dependency.
 - **Shutdown:** On `SIGINT`/`SIGTERM`, the server stops accepting new
   connections and drains in-flight HTTP requests and any dispatched background
   price refresh within `SHUTDOWN_SECONDS`, followed by up to 5 seconds for
@@ -103,7 +106,7 @@ the offending variable name.
 | `MAX_VIEWERS` | `1000` | `1`–`100000` |
 | `REQUESTS_PER_SECOND` | `250` | `1`–`10000` per request group |
 | `REQUEST_CONCURRENCY` | `64` | `1`–`1024` per request group |
-| `MAX_CONNECTIONS` | `128` | `1`–`4096` remote TCP connections (plus `min(MAX_CONNECTIONS, 4)` loopback slots) |
+| `MAX_CONNECTIONS` | `512` | `1`–`4096` remote TCP connections (plus `min(MAX_CONNECTIONS, 4)` loopback slots) |
 | `SHUTDOWN_SECONDS` | `25` | `1`–`120` |
 | `BACKGROUND_REFRESH` | `true` | `true`/`1` or `false`/`0` (startup pre-warm + periodic 10s price / 5m RSS refresh independent of viewer presence) |
 | `RUST_LOG` | `bitcoin_price_tracker=info` locally; `info` in image | `tracing-subscriber` env filter |
@@ -114,19 +117,21 @@ the offending variable name.
   At `MAX_VIEWERS`, existing heartbeats and removals still succeed; new viewers
   receive HTTP `429` with `Retry-After: 15`.
 - **Route groups ([src/limits.rs](../src/limits.rs)):** `/api/price`,
-  `/api/presence`, `/api/news`, `/health`, and UI/assets (`/`, `/assets/*`) each
+  `/api/presence`, `/api/news`, `/health` + `/ready`, and UI/assets (`/`, `/assets/*`) each
   have independent token buckets (burst up to 1 second's allowance) and
   concurrency semaphores:
   - `/api/price`, `/api/presence`, assets: `REQUESTS_PER_SECOND`, `REQUEST_CONCURRENCY`
   - `/api/news`: `REQUESTS_PER_SECOND`, concurrency capped at `min(REQUEST_CONCURRENCY, 8)`
-  - `/health`: fixed `10` req/s and `4` concurrent handlers
+  - `/health` and `/ready`: shared `10` req/s and `4` concurrent handlers
   - Rate exhaustion returns `429` with `Retry-After: 1`; concurrency exhaustion
     returns `503` with `Retry-After: 1`; per-request deadline is `20s` (`408`).
 - **HTTP/1 connection limits ([src/lifecycle.rs](../src/lifecycle.rs), [src/handlers.rs](../src/handlers.rs)):**
-  HTTP/1 only, one request per connection (`keep_alive(false)`), 5s header read
-  timeout, max 64 headers, 16 KiB read buffer, 25s total connection lifetime,
-  and a 1,024-byte HTTP request body limit (`DefaultBodyLimit`). Loopback health
-  probes use a separate connection pool so remote load cannot starve them.
+  HTTP/1.1 with bounded keep-alive (`keep_alive(true)`), 15s header/idle read
+  timeout, max 64 headers, 16 KiB read buffer, 25s per-request handler lifetime,
+  structured `503` (`Retry-After: 1`, `Connection: close`) shedding when a
+  connection pool is saturated, and a 1,024-byte HTTP request body limit
+  (`DefaultBodyLimit`). Loopback probes use a separate connection pool so remote
+  load cannot starve them.
 - **Reverse-proxy responsibility:** No limiter reads forwarded IP headers or
   maintains per-client maps. Enforce TLS and per-client abuse/fairness controls
   at the edge proxy.
@@ -154,13 +159,10 @@ the offending variable name.
   clients fetch the matching hashed assets within milliseconds of loading HTML.
   Behind Cloudflare (`bitcoin.gaddy.it`), edge caching of immutable `/assets/*`
   retains previous-release hashed bundles across container restarts and rollbacks.
-- `GET /` (server-rendered initial price and headlines), `/api/*`, and `/health`
-  return `Cache-Control: no-store` to browsers. Fresh `LIVE` (non-refreshing)
-  `GET /` and `GET /api/price` responses also emit
-  `Cloudflare-CDN-Cache-Control: public, max-age=2, stale-while-revalidate=5`,
-  and fresh `GET /api/news` responses emit
-  `Cloudflare-CDN-Cache-Control: public, max-age=60, stale-while-revalidate=240`
-  for optional Cloudflare Cache Rules.
+- `GET /` (server-rendered initial price and headlines), `/api/*`, `/health`,
+  and `/ready` return `Cache-Control: no-store` and omit public CDN cache
+  headers so authenticated Cloudflare Access responses are never cached publicly
+  at the edge.
 
 ## Logging and clock synchronization
 
@@ -176,8 +178,8 @@ the offending variable name.
   `10001:10001` owns both the mounted data directory and `bitcoin_prices.db`
   (plus WAL/journal files).
 - **Unhealthy container:** Inspect container logs, run
-  `bitcoin_price_tracker --healthcheck` inside the container, and check database
-  readability and `BIND_ADDRESS`.
+  `bitcoin_price_tracker --healthcheck` and `bitcoin_price_tracker --readycheck`
+  inside the container, and check database readability and `BIND_ADDRESS`.
 - **HTTP `429` or busy `503`:** Check viewer/request budgets and proxy traffic.
   These limits do not bypass upstream provider cooldowns; normal dashboard
   retries handle them.

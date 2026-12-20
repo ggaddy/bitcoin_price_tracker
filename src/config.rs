@@ -13,11 +13,6 @@ pub(crate) fn upstream_client_builder() -> ClientBuilder {
     bounded_client_builder().https_only(true)
 }
 
-pub(crate) fn health_client_builder() -> ClientBuilder {
-    // The health probe only connects to the configured local listener.
-    bounded_client_builder().no_proxy()
-}
-
 fn bounded_client_builder() -> ClientBuilder {
     Client::builder()
         .user_agent("bitcoin-price-tracker/0.1")
@@ -72,7 +67,7 @@ impl Default for RuntimeConfig {
             max_viewers: 1000,
             requests_per_second: 250,
             concurrency: 64,
-            max_connections: 128,
+            max_connections: 512,
             shutdown_seconds: 25,
             background_refresh: true,
         }

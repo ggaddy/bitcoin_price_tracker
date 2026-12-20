@@ -6,14 +6,31 @@ use hyper_util::{
 };
 use std::{
     future::Future,
-    sync::{Arc, OnceLock},
+    pin::Pin,
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::{
-    net::TcpListener,
-    sync::{Semaphore, watch},
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{Notify, Semaphore, watch},
     task::JoinSet,
 };
+
+const OVERLOAD_503_BODY: &str = "{\"error\":\"Server busy; retry later.\"}";
+const OVERLOAD_503_RESPONSE: &[u8] = concat!(
+    "HTTP/1.1 503 Service Unavailable\r\n",
+    "content-type: application/json\r\n",
+    "cache-control: no-store\r\n",
+    "x-content-type-options: nosniff\r\n",
+    "x-frame-options: DENY\r\n",
+    "referrer-policy: no-referrer\r\n",
+    "retry-after: 1\r\n",
+    "connection: close\r\n",
+    "content-length: 37\r\n\r\n",
+    "{\"error\":\"Server busy; retry later.\"}"
+)
+.as_bytes();
 
 #[derive(Clone, Copy)]
 pub(crate) struct ConnectionLimits {
@@ -25,11 +42,96 @@ pub(crate) struct ConnectionLimits {
 impl Default for ConnectionLimits {
     fn default() -> Self {
         Self {
-            max_connections: 128,
-            header_timeout: Duration::from_secs(5),
+            max_connections: 512,
+            header_timeout: Duration::from_secs(15),
             lifetime: Duration::from_secs(25),
         }
     }
+}
+
+struct RequestDeadlineGuard {
+    active_deadline: Arc<Mutex<Option<tokio::time::Instant>>>,
+    notify: Arc<Notify>,
+}
+
+impl Drop for RequestDeadlineGuard {
+    fn drop(&mut self) {
+        *self
+            .active_deadline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.notify.notify_one();
+    }
+}
+
+#[derive(Clone)]
+struct TrackedService<S> {
+    inner: S,
+    request_lifetime: Duration,
+    active_deadline: Arc<Mutex<Option<tokio::time::Instant>>>,
+    notify: Arc<Notify>,
+}
+
+impl<S, Req> hyper::service::Service<Req> for TrackedService<S>
+where
+    S: hyper::service::Service<Req>,
+    S::Future: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn call(&self, req: Req) -> Self::Future {
+        *self
+            .active_deadline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(tokio::time::Instant::now() + self.request_lifetime);
+        self.notify.notify_one();
+        let guard = RequestDeadlineGuard {
+            active_deadline: self.active_deadline.clone(),
+            notify: self.notify.clone(),
+        };
+        let fut = self.inner.call(req);
+        Box::pin(async move {
+            let _guard = guard;
+            fut.await
+        })
+    }
+}
+
+async fn shed_overloaded_connection(mut stream: TcpStream, peek_timeout: Duration) {
+    debug_assert_eq!(OVERLOAD_503_BODY.len(), 37);
+    let mut buffer = [0u8; 2048];
+    let mut filled = 0;
+    let _ = tokio::time::timeout(peek_timeout, async {
+        while filled < buffer.len() {
+            match stream.read(&mut buffer[filled..]).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    filled += read;
+                    if buffer[..filled]
+                        .windows(4)
+                        .any(|window| window == b"\r\n\r\n")
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    // Silent sockets (such as raw TCP probes or idle overflow connects) close
+    // cleanly without bytes; HTTP callers receive a structured 503 + Retry-After
+    // instead of an abrupt 0-byte EOF / TCP reset.
+    if filled == 0 {
+        return;
+    }
+    let _ = tokio::time::timeout(Duration::from_millis(250), async {
+        stream.write_all(OVERLOAD_503_RESPONSE).await?;
+        stream.shutdown().await
+    })
+    .await;
 }
 
 pub(crate) async fn serve_tracker_until(
@@ -107,6 +209,7 @@ pub(crate) async fn serve_until(
     // Exec health probes connect over loopback. Remote clients cannot consume
     // these slots by supplying a forwarding header or saturating the origin.
     let local_slots = Arc::new(Semaphore::new(limits.max_connections.min(4)));
+    let shed_slots = Arc::new(Semaphore::new(limits.max_connections.clamp(4, 128)));
     let (stop, _) = watch::channel(false);
     let mut connections = JoinSet::new();
     tokio::pin!(shutdown);
@@ -131,35 +234,73 @@ pub(crate) async fn serve_until(
                     }
                 };
                 // Admission applies before headers are parsed. Never queue a
-                // task or semaphore waiter for an overloaded connection.
+                // semaphore waiter for an overloaded connection; shed excess
+                // HTTP callers with a bounded 503 + Retry-After response.
                 let pool = if peer.ip().is_loopback() { &local_slots } else { &slots };
                 let Ok(permit) = pool.clone().try_acquire_owned() else {
-                    drop(stream);
+                    if let Ok(shed_permit) = shed_slots.clone().try_acquire_owned() {
+                        let peek_timeout = limits.header_timeout.min(Duration::from_millis(100));
+                        connections.spawn(async move {
+                            let _shed_permit = shed_permit;
+                            shed_overloaded_connection(stream, peek_timeout).await;
+                        });
+                    } else {
+                        drop(stream);
+                    }
                     continue;
                 };
-                let service = TowerToHyperService::new(app.clone());
+                let active_deadline = Arc::new(Mutex::new(None));
+                let notify = Arc::new(Notify::new());
+                let service = TrackedService {
+                    inner: TowerToHyperService::new(app.clone()),
+                    request_lifetime: limits.lifetime,
+                    active_deadline: active_deadline.clone(),
+                    notify: notify.clone(),
+                };
                 let mut stopping = stop.subscribe();
                 connections.spawn(async move {
                     let _permit = permit;
                     let mut builder = http1::Builder::new();
                     builder.timer(TokioTimer::new())
+                        // Bounds both initial Slowloris headers and idle time
+                        // between HTTP/1.1 keep-alive requests on reused sockets.
                         .header_read_timeout(limits.header_timeout)
                         .max_headers(64)
                         .max_buf_size(16 * 1024)
-                        // One request per connection bounds idle keep-alive and
-                        // prevents connection recycling from extending its life.
-                        .keep_alive(false);
+                        .keep_alive(true);
                     let connection = builder.serve_connection(TokioIo::new(stream), service);
                     tokio::pin!(connection);
-                    let deadline = tokio::time::Instant::now() + limits.lifetime;
-                    let result = tokio::select! {
-                        result = tokio::time::timeout_at(deadline, &mut connection) => result,
-                        _ = stopping.changed() => {
-                            connection.as_mut().graceful_shutdown();
-                            tokio::time::timeout_at(deadline, &mut connection).await
+                    let outcome = loop {
+                        let current_deadline = *active_deadline
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        tokio::select! {
+                            biased;
+                            result = &mut connection => break Ok(result),
+                            _ = stopping.changed() => {
+                                connection.as_mut().graceful_shutdown();
+                                break tokio::time::timeout(limits.lifetime, &mut connection)
+                                    .await
+                                    .map_err(|_| ());
+                            }
+                            () = async {
+                                match current_deadline {
+                                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                                    None => std::future::pending().await,
+                                }
+                            } => {
+                                let expired = active_deadline
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
+                                if expired {
+                                    break Err(());
+                                }
+                            }
+                            () = notify.notified() => {}
                         }
                     };
-                    if !matches!(result, Ok(Ok(()))) {
+                    if !matches!(outcome, Ok(Ok(()))) {
                         tracing::debug!("connection ended before completing its response");
                     }
                 });

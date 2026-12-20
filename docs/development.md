@@ -73,7 +73,7 @@ containers/volumes with `--network none`, checks the complete five-ELF inventory
 (application plus four native libraries), retired-package, `gconv`, and
 setuid/setgid absence, native symbol imports, built-in NSS configuration,
 `LANG=C` and `LC_ALL=C`, non-root UID/GID `10001:10001`,
-`--healthcheck`, seeded quotes, restart persistence, storage failure/recovery,
+`--healthcheck` and `--readycheck`, seeded quotes, restart persistence, storage failure/recovery,
 bind mounts, and graceful shutdown, then cleans up its own resources.
 
 Also verify the trimmed image's resolver and TLS behavior (requires host Python 3

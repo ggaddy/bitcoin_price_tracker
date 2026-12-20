@@ -484,7 +484,8 @@ pub(crate) async fn security_headers(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let is_api = request.uri().path().starts_with("/api/") || request.uri().path() == "/health";
+    let path = request.uri().path();
+    let is_api = path.starts_with("/api/") || path == "/health" || path == "/ready";
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     headers.insert(
