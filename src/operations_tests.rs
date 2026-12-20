@@ -11,22 +11,44 @@ use std::time::Duration;
 use tokio::{net::TcpListener, sync::oneshot};
 
 #[tokio::test]
-async fn health_is_read_only_and_does_not_activate_providers() {
+async fn health_and_ready_are_read_only_and_decouple_liveness_from_storage() {
     let app = TestApp::new().await;
     let (status, data) = app.request(Method::GET, "/health", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(data, json!({"status": "ok"}));
+    let (ready_status, ready_data) = app.request(Method::GET, "/ready", None).await;
+    assert_eq!(ready_status, StatusCode::OK);
+    assert_eq!(ready_data, json!({"status": "ok"}));
     assert_eq!(app.upstreams.request_counts(), [0; 4]);
     assert_eq!(app.state.presence.generation(), 0);
     assert!(crate::presence::active_viewer_count(&app.state).await == 0);
     let moved = app.state.db_path.with_extension("saved");
     std::fs::rename(&app.state.db_path, &moved).unwrap();
-    let (status, data) = app.request(Method::GET, "/health", None).await;
+    // Liveness stays 200 OK so orchestrators do not crash-loop pods on DB errors.
+    let (live_status, live_data) = app.request(Method::GET, "/health", None).await;
+    assert_eq!(live_status, StatusCode::OK);
+    assert_eq!(live_data, json!({"status": "ok"}));
+    // Readiness reports 503 without recreating the missing database.
+    let (status, data) = app.request(Method::GET, "/ready", None).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(data, json!({"status": "unavailable"}));
     assert!(
         !app.state.db_path.exists(),
-        "health must not create a missing database"
+        "ready must not create a missing database"
+    );
+    std::fs::rename(&moved, &app.state.db_path).unwrap();
+    let (recovered, _) = app.request(Method::GET, "/ready", None).await;
+    assert_eq!(recovered, StatusCode::OK);
+
+    // Signalling shutdown immediately marks readiness 503 while liveness remains 200.
+    app.state.refresh.stop();
+    assert_eq!(
+        app.request(Method::GET, "/ready", None).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        app.request(Method::GET, "/health", None).await.0,
+        StatusCode::OK
     );
 }
 
@@ -651,10 +673,15 @@ async fn incomplete_headers_release_connection_capacity_before_application_deadl
         Duration::from_secs(1),
         ConnectionLimits {
             max_connections: 1,
-            header_timeout: Duration::from_millis(200),
+            header_timeout: Duration::from_millis(500),
             lifetime: Duration::from_secs(2),
         },
     ));
+    let busy_client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
     let mut slow = TcpStream::connect(address).await.unwrap();
     slow.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nX-Slow: ")
         .await
@@ -662,6 +689,19 @@ async fn incomplete_headers_release_connection_capacity_before_application_deadl
     // Give the first accept task a chance to own the sole slot; the timeout
     // assertions below use real sockets rather than a router-only test seam.
     tokio::time::sleep(Duration::from_millis(20)).await;
+    // An overloaded HTTP peer receives a structured 503 + Retry-After + Connection: close.
+    let busy = busy_client
+        .get(format!("http://{address}/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(busy.headers()["retry-after"], "1");
+    assert_eq!(busy.headers()["connection"], "close");
+    let busy_json: serde_json::Value = busy.json().await.unwrap();
+    assert_eq!(busy_json["error"], "Server busy; retry later.");
+
+    // A silent excess peer that sends no HTTP bytes is closed cleanly without waiting forever.
     let mut refused = TcpStream::connect(address).await.unwrap();
     let mut byte = [0; 1];
     let result = tokio::time::timeout(Duration::from_secs(1), refused.read(&mut byte))
@@ -671,6 +711,7 @@ async fn incomplete_headers_release_connection_capacity_before_application_deadl
         matches!(result, Ok(0)) || result.is_err(),
         "excess connection must be closed"
     );
+
     let result = tokio::time::timeout(Duration::from_secs(1), slow.read(&mut byte))
         .await
         .unwrap();
@@ -678,12 +719,48 @@ async fn incomplete_headers_release_connection_capacity_before_application_deadl
         matches!(result, Ok(0)) || result.is_err(),
         "header timeout must close the socket"
     );
-    let response = reqwest::get(format!("http://{address}/health"))
-        .await
+    let keep_alive_client = reqwest::Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(1)
+        .build()
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()["connection"], "close");
-    assert_eq!(response.text().await.unwrap(), "ok");
+    for _ in 0..3 {
+        let response = keep_alive_client
+            .get(format!("http://{address}/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.text().await.unwrap(), "ok");
+    }
+    stop.send(()).unwrap();
+    assert!(server.await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn synchronous_local_http_probe_verifies_health_and_ready_statuses() {
+    let app = TestApp::new().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let state = app.state.clone();
+    let server = tokio::spawn(crate::lifecycle::serve_tracker_until(
+        listener,
+        state.clone(),
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let check = |addr, path: &'static str| {
+        tokio::task::spawn_blocking(move || crate::probe_local_http(addr, path))
+    };
+    assert!(check(address, "/health").await.unwrap().is_ok());
+    assert!(check(address, "/ready").await.unwrap().is_ok());
+
+    state.refresh.stop();
+    assert!(check(address, "/health").await.unwrap().is_ok());
+    assert!(check(address, "/ready").await.unwrap().is_err());
+
     stop.send(()).unwrap();
     assert!(server.await.unwrap().is_ok());
 }
@@ -922,10 +999,7 @@ async fn index_ssr_renders_cached_price_and_news_safely_with_cf_headers() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers()["cache-control"], "no-store");
-    assert_eq!(
-        res.headers()["cloudflare-cdn-cache-control"],
-        "public, max-age=2, stale-while-revalidate=5"
-    );
+    assert!(res.headers().get("cloudflare-cdn-cache-control").is_none());
     let csp = res.headers()["content-security-policy"].to_str().unwrap();
     assert!(csp.contains("script-src 'self'"));
     assert!(csp.contains("style-src 'self'"));
@@ -959,9 +1033,11 @@ async fn index_ssr_renders_cached_price_and_news_safely_with_cf_headers() {
         .unwrap();
     assert_eq!(api_price.status(), StatusCode::OK);
     assert_eq!(api_price.headers()["cache-control"], "no-store");
-    assert_eq!(
-        api_price.headers()["cloudflare-cdn-cache-control"],
-        "public, max-age=2, stale-while-revalidate=5"
+    assert!(
+        api_price
+            .headers()
+            .get("cloudflare-cdn-cache-control")
+            .is_none()
     );
 
     // Verify script breakout escaping in render_index_html directly.

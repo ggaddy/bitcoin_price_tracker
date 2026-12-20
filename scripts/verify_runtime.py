@@ -45,10 +45,12 @@ def run_volume_script(code):
 def wait_healthy(target):
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
-        if command('exec', target, 'bitcoin_price_tracker', '--healthcheck', check=False).returncode == 0:
+        live = command('exec', target, 'bitcoin_price_tracker', '--healthcheck', check=False).returncode == 0
+        ready = command('exec', target, 'bitcoin_price_tracker', '--readycheck', check=False).returncode == 0
+        if live and ready:
             return
         time.sleep(.25)
-    raise RuntimeError('Image did not become healthy: ' + command('logs', target).stdout)
+    raise RuntimeError('Image did not become healthy/ready: ' + command('logs', target).stdout)
 
 
 http = '''
@@ -153,6 +155,7 @@ try:
     assert command('exec', container, '/bin/sh', '-c', 'true', check=False).returncode != 0, 'Runtime unexpectedly includes a shell'
     probe(http + '''
 assert request('/health') == (200, {'status': 'ok'})
+assert request('/ready') == (200, {'status': 'ok'})
 status, data = request('/api/price')
 assert status == 503 and data['status'] == 'UNAVAILABLE'
 assert data['active_viewers'] == 0
@@ -192,6 +195,7 @@ assert startup['price']['status'] == 'LIVE' and startup['price']['average_price'
 assert not startup['price']['refreshing'] and not startup['price']['refresh_succeeded']
 assert request('/api/presence', {'session_id':'runtime-startup', 'active':False}) == (200, {'active_viewers':0})
 assert request('/health') == (200, {'status':'ok'})
+assert request('/ready') == (200, {'status':'ok'})
 print('Seeded quote serving, cached startup registration and pause/resume passed without upstream calls.')
 ''')
     command('stop', '--time', '10', container)
@@ -211,12 +215,14 @@ assert [source['price_usd'] for source in data['sources']] == [100000, 100100, 1
 assert all(health['last_attempt']['outcome'] == 'success' for health in data['provider_health'])
 conn.execute('ALTER TABLE provider_health RENAME TO unavailable_health')
 conn.commit()
-assert request('/health') == (503, {'status':'unavailable'})
-print('Graceful shutdown, restart persistence and unhealthy database detection passed.')
+assert request('/health') == (200, {'status':'ok'})
+assert request('/ready') == (503, {'status':'unavailable'})
+print('Graceful shutdown, restart persistence and liveness/readiness separation passed.')
 ''', mount=True)
-    assert command('exec', container, 'bitcoin_price_tracker', '--healthcheck', check=False).returncode != 0
-    probe("import sqlite3; c=sqlite3.connect('/app/data/bitcoin_prices.db'); c.execute('ALTER TABLE unavailable_health RENAME TO provider_health'); c.commit()", mount=True)
     command('exec', container, 'bitcoin_price_tracker', '--healthcheck')
+    assert command('exec', container, 'bitcoin_price_tracker', '--readycheck', check=False).returncode != 0
+    probe("import sqlite3; c=sqlite3.connect('/app/data/bitcoin_prices.db'); c.execute('ALTER TABLE unavailable_health RENAME TO provider_health'); c.commit()", mount=True)
+    command('exec', container, 'bitcoin_price_tracker', '--readycheck')
     invalid = command('run', '--rm', '--network', 'none', '-e', 'BIND_ADDRESS=invalid', args.image, check=False)
     assert invalid.returncode != 0 and 'BIND_ADDRESS' in invalid.stdout + invalid.stderr
     print('Health probe recovery and configuration failure passed.')
@@ -232,7 +238,7 @@ print('Graceful shutdown, restart persistence and unhealthy database detection p
                                      '--security-opt=no-new-privileges', '-v', str(data_dir) + ':/app/data', args.image).stdout.strip()
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
-                if command('exec', bind_container, 'bitcoin_price_tracker', '--healthcheck', check=False).returncode == 0:
+                if command('exec', bind_container, 'bitcoin_price_tracker', '--readycheck', check=False).returncode == 0:
                     break
                 time.sleep(.25)
             else:

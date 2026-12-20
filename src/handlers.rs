@@ -8,7 +8,6 @@ use axum::{
 use tracing::warn;
 
 use crate::{
-    models::PriceStatus,
     news::cached_news_snapshot,
     presence::{PresenceError, PresencePayload, PresenceResponse},
     refresh::{cached_prices, read_cached_price_snapshot},
@@ -17,12 +16,11 @@ use crate::{
     ui::{preload_link_header, render_index_html},
 };
 
-const PRICE_CDN_CACHE_CONTROL: &str = "public, max-age=2, stale-while-revalidate=5";
-
 pub(crate) fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/health", get(health))
+        .route("/ready", get(ready))
         .route("/assets/dashboard.js", get(crate::ui::dashboard_js))
         .route("/assets/dashboard.css", get(crate::ui::dashboard_css))
         .route("/assets/{file}", get(crate::ui::hashed_asset))
@@ -45,15 +43,6 @@ async fn index(State(state): State<AppState>) -> impl IntoResponse {
     let mut headers = HeaderMap::new();
     headers.insert(header::LINK, preload_link_header());
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    if price
-        .as_ref()
-        .is_some_and(|report| report.status == PriceStatus::Live && !report.refreshing)
-    {
-        headers.insert(
-            "cloudflare-cdn-cache-control",
-            HeaderValue::from_static(PRICE_CDN_CACHE_CONTROL),
-        );
-    }
     (headers, Html(html))
 }
 
@@ -82,21 +71,26 @@ async fn update_presence(
 
 async fn btc_prices(State(state): State<AppState>) -> impl IntoResponse {
     let (status, price) = cached_prices(&state).await;
-    let mut headers = HeaderMap::new();
-    if status == StatusCode::OK && price.status == PriceStatus::Live && !price.refreshing {
-        headers.insert(
-            "cloudflare-cdn-cache-control",
-            HeaderValue::from_static(PRICE_CDN_CACHE_CONTROL),
-        );
-    }
-    (status, headers, Json(price))
+    (status, Json(price))
 }
 
-async fn health(State(state): State<AppState>) -> impl IntoResponse {
+async fn health() -> impl IntoResponse {
+    // Pure process & HTTP accept-loop liveness: never couple container restart
+    // probes to storage availability or transient database elections.
+    (StatusCode::OK, Json(serde_json::json!({"status": "ok"})))
+}
+
+async fn ready(State(state): State<AppState>) -> impl IntoResponse {
+    if state.refresh.is_stopping() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"status": "unavailable"})),
+        );
+    }
     match load_price_state(state.db_path.clone()).await {
         Ok(_) => (StatusCode::OK, Json(serde_json::json!({"status": "ok"}))),
         Err(error) => {
-            warn!(error = %error, "health database read failed");
+            warn!(error = %error, "readiness database read failed");
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({"status": "unavailable"})),

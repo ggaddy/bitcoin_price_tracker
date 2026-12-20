@@ -93,7 +93,7 @@ pub(crate) async fn limit_requests(
     let gate = match request.uri().path() {
         "/api/price" => &state.limits.price,
         "/api/presence" => &state.limits.presence,
-        "/health" => &state.limits.health,
+        "/health" | "/ready" => &state.limits.health,
         "/api/news" => &state.limits.news,
         _ => &state.limits.assets,
     };

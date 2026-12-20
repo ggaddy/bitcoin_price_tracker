@@ -20,7 +20,7 @@ Open `http://localhost:3000` in a visible browser tab.
 - Prices persist to `data/bitcoin_prices.db` by default (only the latest merged
   snapshot and per-provider health are retained; this is not a historical
   time-series database).
-- An empty database is healthy (`GET /health` returns `200`). On startup,
+- An empty database is ready (`GET /health` and `GET /ready` return `200`). On startup,
   background pre-warm (`BACKGROUND_REFRESH=true` by default) begins fetching
   quotes and RSS headlines immediately; `GET /api/price` returns HTTP `503`
   with status `UNAVAILABLE` only until the first valid quote commits.
@@ -57,6 +57,7 @@ With the server running locally:
 
 ```bash
 curl http://localhost:3000/health
+curl http://localhost:3000/ready
 curl http://localhost:3000/api/price
 curl http://localhost:3000/api/news
 curl -X POST http://localhost:3000/api/presence -H 'Content-Type: application/json' \

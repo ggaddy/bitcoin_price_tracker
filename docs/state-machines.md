@@ -53,7 +53,7 @@ States: `Configuring`, `Probing`, `Initializing`, `Serving`, `Stopping`,
 | From | Event / guard | To / effects |
 | --- | --- | --- |
 | Configuring | Invalid address, zero/out-of-range limit, invalid numeric setting | Exited(failure), before bind or migration |
-| Configuring | Valid config and `--healthcheck` | Probing; bounded local `/health` request with proxies disabled |
+| Configuring | Valid config and `--healthcheck` or `--readycheck` | Probing; synchronous pre-Tokio loopback TCP HTTP request to `/health` or `/ready` |
 | Probing | Success status / request or status failure | Exited(success) / Exited(failure) |
 | Configuring | Normal invocation | Initializing: client setup, SQLite initialization, then bind |
 | Initializing | Client, migration or bind error | Exited(failure); a failed migration rolls back |
@@ -78,24 +78,29 @@ and `tracker_background_drain_uses_the_existing_shutdown_deadline`.
 
 Implementation: `lifecycle::serve_until`.
 
-States: `Accepted`, `Rejected`, `ReadingHeaders`, `ServingRequest`, `Graceful`,
+States: `Accepted`, `Shedding`, `Rejected`, `ReadingHeaders`, `ServingRequest`, `Graceful`,
 `Closed`. Remote and loopback connections use separate fixed semaphore pools;
-loopback has `min(MAX_CONNECTIONS, 4)` slots.
+loopback has `min(MAX_CONNECTIONS, 4)` slots, and excess connections enter a
+bounded shedding pool (`clamp(MAX_CONNECTIONS, 4, 128)`).
 
 | From | Event / guard | To / effects |
 | --- | --- | --- |
-| Accepted | Its pool has no permit | Rejected → Closed; drop socket without queuing a waiter |
-| Accepted | Permit acquired | ReadingHeaders; start header and whole-connection deadlines |
-| ReadingHeaders | Valid complete headers within limits | ServingRequest |
-| ReadingHeaders | Header timeout (default 5s), parse/size/count error, disconnect | Closed; release permit |
-| ReadingHeaders / ServingRequest | Shutdown notification | Graceful; disable further admission on that connection, retain original lifetime deadline |
-| ServingRequest / Graceful | Response done or disconnect | Closed; HTTP/1 keep-alive disabled |
-| Any admitted connection | Lifetime (default 25s) or forced shutdown deadline | Closed; task/connection dropped, permit released |
+| Accepted | Pool full and shed pool full | Rejected → Closed; drop socket without queuing a waiter |
+| Accepted | Pool full, shed permit acquired | Shedding; peek up to 100ms for HTTP request bytes, emit `503` + `Retry-After: 1` + `Connection: close` (or close silently if 0 bytes), then Closed |
+| Accepted | Permit acquired | ReadingHeaders; start header/idle deadline (default 15s) |
+| ReadingHeaders | Valid complete headers within limits | ServingRequest; arm per-request lifetime deadline (default 25s) |
+| ReadingHeaders | Header/idle timeout (default 15s), parse/size/count error, disconnect | Closed; release permit |
+| ReadingHeaders / ServingRequest | Shutdown notification | Graceful; disable keep-alive for new requests on that connection, drain in-flight request within lifetime |
+| ServingRequest | Response done (keep-alive) | ReadingHeaders; clear per-request deadline, reset idle header timer |
+| ServingRequest / Graceful | Response done (`Connection: close` or Graceful) or disconnect | Closed; release permit |
+| ServingRequest | Active per-request lifetime (default 25s) or forced shutdown deadline | Closed; task/connection dropped, permit released |
 
-Invariants: one request per connection; no forwarding header can choose the
-loopback pool; connection-task count is bounded by both pools, with completed
-tasks reaped by the accept loop. Application cancellation still has to respect
-the independent storage-work lifetime in machine 3.
+Invariants: persistent HTTP/1.1 keep-alive reuses sockets while bounding idle
+waits via `header_timeout` and bounding every active request via `lifetime`; no
+forwarding header can choose the loopback pool; connection-task count is bounded
+by the remote, loopback, and shed pools, with completed tasks reaped by the
+accept loop. Application cancellation still has to respect the independent
+storage-work lifetime in machine 3.
 
 Evidence: `incomplete_headers_release_connection_capacity_before_application_deadline`
 and `connection_lifetime_bounds_a_stalled_handler_and_frees_its_slot` use local

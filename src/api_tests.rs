@@ -1639,11 +1639,13 @@ async fn cached_price_reads_serve_from_memory_without_touching_sqlite() {
     assert_eq!(quote_values(&cached), quote_values(&seeded));
     conn.execute_batch("COMMIT;").unwrap();
 
-    // GET /health must continue probing SQLite directly.
+    // GET /health stays live (200) while GET /ready probes SQLite directly (503).
     let moved = app.state.db_path.with_extension("moved");
     std::fs::rename(&app.state.db_path, &moved).unwrap();
     let (health_status, _) = app.request(axum::http::Method::GET, "/health", None).await;
-    assert_eq!(health_status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(health_status, StatusCode::OK);
+    let (ready_status, _) = app.request(axum::http::Method::GET, "/ready", None).await;
+    assert_eq!(ready_status, StatusCode::SERVICE_UNAVAILABLE);
     let (still_cached_status, _) = app.price().await;
     assert_eq!(still_cached_status, StatusCode::OK);
     std::fs::rename(&moved, &app.state.db_path).unwrap();

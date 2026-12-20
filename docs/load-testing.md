@@ -42,7 +42,7 @@ tests remain opt-in and `cargo test --locked` skips the serving fixture.
 The app and mock listeners bind only to `127.0.0.1` on OS-assigned ports. Linux
 clients bind their source to an IPv4 address on a local non-loopback interface;
 the harness verifies the accepted peer before testing. This exercises the
-normal 128-connection pool while keeping the listener inaccessible remotely.
+normal `MAX_CONNECTIONS` pool (default 512) while keeping the listener inaccessible remotely.
 Plain loopback load would incorrectly measure the four reserved probe slots.
 An available local non-loopback IPv4 interface is required; no packets are sent
 to a remote host to discover it. Separate health requests test each pool.

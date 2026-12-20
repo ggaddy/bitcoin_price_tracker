@@ -18,7 +18,6 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const MAX_FEED_BYTES: usize = 2 * 1024 * 1024;
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_HEADLINES: usize = 30;
-const CDN_CACHE_CONTROL_FRESH: &str = "public, max-age=60, stale-while-revalidate=240";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct NewsItem {
@@ -350,11 +349,6 @@ async fn news_response(
     if cache.refreshing {
         let retry_after = if cache.items.is_none() { "1" } else { "2" };
         headers.insert("retry-after", HeaderValue::from_static(retry_after));
-    } else if cache.items.is_some() && !stale {
-        headers.insert(
-            "cloudflare-cdn-cache-control",
-            HeaderValue::from_static(CDN_CACHE_CONTROL_FRESH),
-        );
     }
     (
         if cache.items.is_some() {
@@ -441,10 +435,10 @@ mod tests {
     #[tokio::test]
     async fn cached_feed_and_failures_are_served_without_refetching() {
         let cached = Arc::new(sample_items("Cached headline"));
-        for (items, stale, expected_status, expect_cdn_cache) in [
-            (Some(cached.clone()), false, StatusCode::OK, true),
-            (Some(cached.clone()), true, StatusCode::OK, false),
-            (None, true, StatusCode::SERVICE_UNAVAILABLE, false),
+        for (items, stale, expected_status) in [
+            (Some(cached.clone()), false, StatusCode::OK),
+            (Some(cached.clone()), true, StatusCode::OK),
+            (None, true, StatusCode::SERVICE_UNAVAILABLE),
         ] {
             let state = AppState::new(reqwest::Client::new(), std::path::PathBuf::new());
             *state.news.lock().await = FeedCache {
@@ -458,10 +452,7 @@ mod tests {
             assert_eq!(body.items, items);
             assert_eq!(body.stale, stale);
             assert!(!body.refreshing);
-            assert_eq!(
-                headers.get("cloudflare-cdn-cache-control").is_some(),
-                expect_cdn_cache
-            );
+            assert!(headers.get("cloudflare-cdn-cache-control").is_none());
         }
     }
 
@@ -523,10 +514,7 @@ mod tests {
             let (_, headers, Json(body)) = news_response(&state, std::future::pending()).await;
             assert_eq!(body.items.as_deref(), Some(&updated));
             assert!(!body.stale && !body.refreshing);
-            assert_eq!(
-                headers["cloudflare-cdn-cache-control"],
-                CDN_CACHE_CONTROL_FRESH
-            );
+            assert!(headers.get("cloudflare-cdn-cache-control").is_none());
         }
     }
 
