@@ -6,8 +6,8 @@ use crate::{
     config::UPSTREAM_BODY_LIMIT,
     errors::{ProviderError, ProviderErrorKind, RefreshError, RetryAfter},
     models::{LastAttempt, ProviderHealth, QuoteKind, StoredQuote, is_valid_price},
+    rqlite::StoredPriceState,
     state::AppState,
-    storage::store_refresh,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,11 +141,8 @@ pub(crate) struct RefreshOutcome {
 pub(crate) async fn refresh_snapshot(
     state: &AppState,
     sources: &[UpstreamSource],
-) -> RefreshOutcome {
-    let cold_start = sources.len() > 1
-        && state
-            .cached_price_state()
-            .is_none_or(|cached| cached.snapshot.is_none());
+    cold_start: bool,
+) -> (RefreshOutcome, Option<StoredPriceState>) {
     let mut set = JoinSet::new();
     for &source in &UpstreamSource::ALL {
         if sources.contains(&source) {
@@ -168,15 +165,16 @@ pub(crate) async fn refresh_snapshot(
         if cold_start
             && !early_committed
             && let Ok(ref first_quote) = quote
-            && let Ok((_, committed)) = store_refresh(
-                state.db_path.clone(),
-                vec![first_quote.clone()],
-                vec![observation.clone()],
-                state.clock.now_unix(),
-            )
-            .await
+            && let Ok((_, committed)) = state
+                .rqlite
+                .store_refresh(
+                    vec![first_quote.clone()],
+                    vec![observation.clone()],
+                    state.clock.now_unix(),
+                )
+                .await
         {
-            state.set_cached_price_state(committed);
+            state.publish_early_price_commit(committed);
             early_committed = true;
         }
         collected.push((source, observation, quote));
@@ -193,19 +191,17 @@ pub(crate) async fn refresh_snapshot(
             Err(error) => failures.push(error),
         }
     }
-    let stored = store_refresh(
-        state.db_path.clone(),
-        refreshed,
-        health,
-        state.clock.now_unix(),
-    )
-    .await
-    .map(|(saved, committed)| {
-        state.set_cached_price_state(committed);
-        saved
-    })
-    .map_err(RefreshError);
-    RefreshOutcome { failures, stored }
+    let mut committed_state = None;
+    let stored = state
+        .rqlite
+        .store_refresh(refreshed, health, state.clock.now_unix())
+        .await
+        .map(|(saved, committed)| {
+            committed_state = Some(committed);
+            saved
+        })
+        .map_err(RefreshError);
+    (RefreshOutcome { failures, stored }, committed_state)
 }
 
 async fn fetch_source(state: &AppState, provider: UpstreamSource) -> Result<f64, ProviderError> {

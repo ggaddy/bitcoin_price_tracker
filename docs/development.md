@@ -14,8 +14,9 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-Ordinary Rust tests use local mock providers, injected clocks, and temporary
-SQLite files; they do not contact public upstream APIs.
+Ordinary Rust tests use local mock providers, an in-process `MockRqlite` HTTP
+transaction fixture, and injected clocks; they do not require an external
+`rqlite` daemon or contact public upstream APIs.
 
 ## Browser tests
 
@@ -62,35 +63,36 @@ For full local capacity and contention runs, see
 ### Runtime image verification
 
 With Docker or Podman, Python 3, and host `readelf` (from `binutils`), verify a
-built image (such as `btc-matrix` from [docs/operations.md](operations.md#named-volume-recommended)):
+built image (such as `btc-matrix` from [docs/operations.md](operations.md#local-container--rqlite-quick-start)):
 
 ```bash
 python3 scripts/verify_runtime.py --engine docker --image btc-matrix
 ```
 
-[scripts/verify_runtime.py](../scripts/verify_runtime.py) creates disposable
-containers/volumes with `--network none`, checks the complete five-ELF inventory
-(application plus four native libraries), retired-package, `gconv`, and
-setuid/setgid absence, native symbol imports, built-in NSS configuration,
-`LANG=C` and `LC_ALL=C`, non-root UID/GID `10001:10001`,
-`--healthcheck` and `--readycheck`, seeded quotes, restart persistence, storage failure/recovery,
-bind mounts, and graceful shutdown, then cleans up its own resources.
+[scripts/verify_runtime.py](../scripts/verify_runtime.py) inspects the exact
+`FROM scratch` rootfs tarball (enforcing a single static musl ELF with no
+`INTERP` or `(NEEDED)` entries, zero `.deb` package metadata, zero `.so` files,
+zero setuid/setgid entries, `LANG=C` / `LC_ALL=C`, and non-root UID/GID
+`10001:10001`), then boots a disposable `rqlite:10.10.2` node and the candidate
+tracker inside a shared `--network none` namespace to verify `--healthcheck`,
+`--readycheck`, seeded `rqlite` quotes, cached startup presence, tracker restart
+persistence, `rqlite` outage liveness/readiness separation + cached serving,
+fail-fast config checks, and graceful `SIGTERM` shutdown.
 
-Also verify the trimmed image's resolver and TLS behavior (requires host Python 3
-and OpenSSL; no host Rust toolchain required):
+Also verify the static image's resolver and Rustls TLS behavior (requires host
+Python 3 and OpenSSL; no host Rust toolchain required):
 
 ```bash
 python3 scripts/verify_runtime_network.py --engine docker --image btc-matrix
 ```
 
 [scripts/verify_runtime_network.py](../scripts/verify_runtime_network.py)
-compiles a disposable validation helper with the pinned build stage and locked
-dependencies and runs it inside the final image against loopback host-file, DNS
-(A records and AAAA no-data fallback), and private-CA HTTPS fixtures with no
-external runtime network. It verifies certificate-name/untrusted-CA rejection
-and the libraries actually loaded after those operations. New native
-dependencies, non-C locales, extra NSS backends, or native plugins require a new
-library review.
+compiles a disposable static `x86_64-unknown-linux-musl` validation helper with
+the pinned build stage and locked dependencies and runs it inside the final
+`FROM scratch` image against loopback `/etc/hosts`, DNS (`A` records and `AAAA`
+no-data fallback), and private-CA HTTPS fixtures with no external runtime
+network. It verifies certificate-name/untrusted-CA rejection and confirms zero
+`.so` libraries are loaded in `/proc/self/maps`.
 
 Also verify that runtime advisory exceptions have not expired:
 
@@ -154,9 +156,9 @@ action SHAs and read-only `contents` permissions:
 | `runtime` | `test_load_test.py`, `docker build`, `verify_runtime.py`, `verify_runtime_network.py`, `check_image_exceptions.py`, Grype `v0.124.0` (`severity-cutoff: high`, `.grype.yaml`) |
 | `published-image` | Weekly schedule only: `check_image_exceptions.py` + Grype scan of resolved `agaddy/bitcoin_price_tracker:latest` digest |
 
-There are no accepted Rust or npm advisories. Runtime-image applicability
-exceptions are governed by [SECURITY.md](../SECURITY.md) and
-[.grype.yaml](../.grype.yaml).
+There are no accepted Rust, npm, or candidate runtime-image advisories.
+Transitional published-image exceptions in [.grype.yaml](../.grype.yaml) are
+governed by [SECURITY.md](../SECURITY.md).
 
 ## Releases
 

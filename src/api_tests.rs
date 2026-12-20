@@ -7,8 +7,7 @@ use crate::{
     config::UPSTREAM_REQUEST_TIMEOUT,
     presence::active_viewer_count,
     pricing::UpstreamSource,
-    storage::load_latest_snapshot,
-    test_support::{FixtureResponse, TEST_NOW, TestApp},
+    test_support::{FixtureResponse, MockQuoteRow, MockSnapshotMeta, TEST_NOW, TestApp},
 };
 
 // Earlier regressions compare retained quote values; age and freshness now
@@ -195,29 +194,32 @@ async fn startup_snapshot_cannot_bypass_admission_or_activate_an_inactive_viewer
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert!(denied.get("price").is_none());
     assert_eq!(app.upstreams.request_counts(), [0; 4]);
-    assert_eq!(active_viewer_count(&app.state).await, 1);
+    assert_eq!(active_viewer_count(&app.state), 1);
 }
 
 #[tokio::test]
 async fn legacy_database_recovers_through_partial_refresh_and_restart() {
     for with_refreshed_source in [false, true] {
-        let mut app = TestApp::with_database_seed(|path| {
-            let conn = rusqlite::Connection::open(path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE price_snapshots (
-                id INTEGER PRIMARY KEY, fetched_at_unix INTEGER NOT NULL,
-                average_price REAL, spread REAL, warnings_json TEXT NOT NULL);
-                CREATE TABLE source_prices (id INTEGER PRIMARY KEY,
-                snapshot_id INTEGER NOT NULL REFERENCES price_snapshots(id) ON DELETE CASCADE,
-                source TEXT NOT NULL, price_usd REAL NOT NULL);
-                INSERT INTO price_snapshots VALUES (1, 1699999900, 42, 42, '[]');
-                INSERT INTO source_prices VALUES (1, 1, 'CoinGecko', 90000),
-                (2, 1, 'Coinbase', 90001), (3, 1, 'Kraken', 90002), (4, 1, 'Gemini', 90003);",
-            )
-            .unwrap();
-            if with_refreshed_source {
-                conn.execute_batch("ALTER TABLE price_snapshots ADD COLUMN refreshed_source TEXT;")
-                    .unwrap();
+        let mut app = TestApp::with_rqlite_seed(|db| {
+            db.snapshot_meta = Some(MockSnapshotMeta {
+                fetched_at_unix: 1699999900,
+                warnings_json: "[]".to_string(),
+                refreshed_source: with_refreshed_source.then(|| "CoinGecko".to_string()),
+            });
+            for (source, price_usd, kind) in [
+                ("CoinGecko", 90000.0, "aggregate"),
+                ("Coinbase", 90001.0, "spot"),
+                ("Kraken", 90002.0, "last_trade"),
+                ("Gemini", 90003.0, "bid"),
+            ] {
+                db.source_quotes.insert(
+                    source.to_string(),
+                    MockQuoteRow {
+                        price_usd,
+                        last_success_at_unix: None,
+                        quote_kind: kind.to_string(),
+                    },
+                );
             }
         })
         .await;
@@ -297,10 +299,13 @@ async fn unavailable_and_database_read_failure_expose_consistent_contracts() {
         assert!(health["last_attempt"]["error"]["message"].is_string());
         assert!(health["last_attempt"]["error"]["http_status"].is_null());
     }
-    let conn = rusqlite::Connection::open(&app.state.db_path).unwrap();
-    conn.execute_batch("ALTER TABLE provider_health RENAME TO private_health;")
-        .unwrap();
-    app.state.clear_price_cache();
+    app.rqlite.mutate_data(|db| {
+        db.provider_health
+            .get_mut("CoinGecko")
+            .unwrap()
+            .attempt_outcome = "private_health".to_string();
+    });
+    app.state.clear_price_cache().await;
     let (http, unreadable) = app.refresh_and_price().await;
     assert_eq!(http, StatusCode::INTERNAL_SERVER_ERROR);
     assert_freshness_contract(&unreadable, "UNAVAILABLE", 0);
@@ -353,15 +358,25 @@ async fn unknown_and_future_observations_do_not_reuse_snapshot_aggregates() {
     app.presence(true).await;
     app.refresh_and_price().await;
     app.presence(false).await;
-    let conn = rusqlite::Connection::open(&app.state.db_path).unwrap();
-    conn.execute_batch(
-        "UPDATE price_snapshots SET average_price = 1, spread = 2;
-        UPDATE source_prices SET last_success_at_unix = CASE source
-            WHEN 'CoinGecko' THEN NULL WHEN 'Coinbase' THEN 1700000001
-            WHEN 'Kraken' THEN 1699999910 ELSE 1699999911 END;",
-    )
-    .unwrap();
-    app.state.clear_price_cache();
+    app.rqlite.mutate_data(|db| {
+        db.source_quotes
+            .get_mut("CoinGecko")
+            .unwrap()
+            .last_success_at_unix = None;
+        db.source_quotes
+            .get_mut("Coinbase")
+            .unwrap()
+            .last_success_at_unix = Some(1700000001);
+        db.source_quotes
+            .get_mut("Kraken")
+            .unwrap()
+            .last_success_at_unix = Some(1699999910);
+        db.source_quotes
+            .get_mut("Gemini")
+            .unwrap()
+            .last_success_at_unix = Some(1699999911);
+    });
+    app.state.clear_price_cache().await;
     let (_, data) = app.refresh_and_price().await;
     assert_eq!(data["sources"][0]["freshness"], "unknown");
     assert_eq!(data["sources"][1]["freshness"], "future");
@@ -371,16 +386,22 @@ async fn unknown_and_future_observations_do_not_reuse_snapshot_aggregates() {
     assert_eq!(data["average_price"], 100300.0);
     assert_eq!(data["spread"], 0.0);
     assert_eq!(data["status"], "DEGRADED");
-    conn.execute("UPDATE source_prices SET last_success_at_unix = NULL", [])
-        .unwrap();
-    app.state.clear_price_cache();
+    app.rqlite.mutate_data(|db| {
+        for quote in db.source_quotes.values_mut() {
+            quote.last_success_at_unix = None;
+        }
+    });
+    app.state.clear_price_cache().await;
     let (status, unknown) = app.refresh_and_price().await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(unknown["status"], "STALE");
     assert!(unknown["average_price"].is_null());
-    conn.execute("UPDATE source_prices SET price_usd = 0", [])
-        .unwrap();
-    app.state.clear_price_cache();
+    app.rqlite.mutate_data(|db| {
+        for quote in db.source_quotes.values_mut() {
+            quote.price_usd = 0.0;
+        }
+    });
+    app.state.clear_price_cache().await;
     let (status, invalid) = app.refresh_and_price().await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(invalid["status"], "UNAVAILABLE");
@@ -482,12 +503,7 @@ async fn rate_limited_provider_does_not_block_healthy_rotation_or_lose_retry_on_
     let app = TestApp::new().await;
     app.presence(true).await;
     app.refresh_and_price().await;
-    let conn = rusqlite::Connection::open(&app.state.db_path).unwrap();
-    conn.execute_batch(
-        "CREATE TRIGGER reject_snapshot BEFORE INSERT ON price_snapshots
-        BEGIN SELECT RAISE(ABORT, 'test write failure'); END;",
-    )
-    .unwrap();
+    app.rqlite.set_fail_writes(Some("test write failure"));
     let mut response = FixtureResponse::json(json!({}));
     response.status = StatusCode::TOO_MANY_REQUESTS;
     response
@@ -507,7 +523,7 @@ async fn rate_limited_provider_does_not_block_healthy_rotation_or_lose_retry_on_
             .contains("Failed to store")
     );
     assert_eq!(app.upstreams.request_counts(), [2; 4]);
-    conn.execute_batch("DROP TRIGGER reject_snapshot;").unwrap();
+    app.rqlite.set_fail_writes(None);
     for _ in 0..4 {
         app.clock.advance(Duration::from_secs(10));
         app.presence(true).await;
@@ -553,11 +569,12 @@ async fn partial_cold_start_keeps_the_only_successful_provider() {
     );
     assert_eq!(data["average_price"], 100_300.0);
     assert_eq!(data["spread"], 0.0);
-    let refreshed_source: String = rusqlite::Connection::open(&app.state.db_path)
+    let refreshed_source = app
+        .rqlite
+        .snapshot_data()
+        .snapshot_meta
         .unwrap()
-        .query_row("SELECT refreshed_source FROM price_snapshots", [], |row| {
-            row.get(0)
-        })
+        .refreshed_source
         .unwrap();
     assert_eq!(refreshed_source, "Gemini");
     assert_eq!(data["warnings"].as_array().unwrap().len(), 3);
@@ -580,12 +597,12 @@ async fn partial_cold_start_keeps_the_only_successful_provider() {
 
 #[tokio::test]
 async fn invalid_provider_data_retains_valid_observations_and_records_failure_health() {
-    use crate::{models::LastAttempt, storage::load_price_state};
+    use crate::models::LastAttempt;
 
     let app = TestApp::new().await;
     app.presence(true).await;
     app.refresh_and_price().await;
-    let before = load_price_state(app.state.db_path.clone()).await.unwrap();
+    let before = app.state.rqlite.load_price_state().await.unwrap();
     for (source, body) in [
         (UpstreamSource::CoinGecko, json!({"bitcoin": {"usd": -1}})),
         (
@@ -610,7 +627,7 @@ async fn invalid_provider_data_retains_valid_observations_and_records_failure_he
     app.presence(true).await;
     let (_, failed) = app.refresh_and_price().await;
     assert_eq!(failed["refresh_succeeded"], false);
-    let stored = load_price_state(app.state.db_path.clone()).await.unwrap();
+    let stored = app.state.rqlite.load_price_state().await.unwrap();
     assert_eq!(stored.snapshot, before.snapshot);
     assert!(stored.provider_health.iter().all(|health| matches!(health.last_attempt, LastAttempt::Failure { attempted_at_unix, .. } if attempted_at_unix == TEST_NOW + 10)));
     for (source, body) in [
@@ -639,24 +656,19 @@ async fn invalid_provider_data_retains_valid_observations_and_records_failure_he
     app.presence(false).await;
     app.presence(true).await;
     assert_eq!(app.refresh_and_price().await.1["refresh_succeeded"], true);
-    let recovered = load_price_state(app.state.db_path.clone()).await.unwrap();
+    let recovered = app.state.rqlite.load_price_state().await.unwrap();
     assert!(recovered.provider_health.iter().all(|health| matches!(health.last_attempt, LastAttempt::Success { attempted_at_unix } if attempted_at_unix == TEST_NOW + 20)));
 }
 
 #[tokio::test]
 async fn invalid_retained_quote_is_excluded_when_healthy_providers_refresh() {
-    use crate::storage::load_price_state;
-
     let app = TestApp::new().await;
     app.presence(true).await;
     app.refresh_and_price().await;
-    let conn = rusqlite::Connection::open(&app.state.db_path).unwrap();
-    conn.execute(
-        "UPDATE source_prices SET price_usd = -1 WHERE source = 'CoinGecko'",
-        [],
-    )
-    .unwrap();
-    app.state.clear_price_cache();
+    app.rqlite.mutate_data(|db| {
+        db.source_quotes.get_mut("CoinGecko").unwrap().price_usd = -1.0;
+    });
+    app.state.clear_price_cache().await;
     app.upstreams
         .provider(UpstreamSource::CoinGecko)
         .set_response(FixtureResponse::json(json!({})));
@@ -664,7 +676,7 @@ async fn invalid_retained_quote_is_excluded_when_healthy_providers_refresh() {
     app.presence(false).await;
     app.presence(true).await;
     assert_eq!(app.refresh_and_price().await.1["refresh_succeeded"], true);
-    let stored = load_price_state(app.state.db_path.clone()).await.unwrap();
+    let stored = app.state.rqlite.load_price_state().await.unwrap();
     let quotes = stored.snapshot.unwrap().sources;
     assert_eq!(quotes.len(), 3);
     assert!(
@@ -676,15 +688,12 @@ async fn invalid_retained_quote_is_excluded_when_healthy_providers_refresh() {
 
 #[tokio::test]
 async fn partial_refresh_preserves_failed_quote_observation_and_health_survives_restart() {
-    use crate::{
-        models::{LastAttempt, QuoteKind},
-        storage::load_price_state,
-    };
+    use crate::models::{LastAttempt, QuoteKind};
 
     let mut app = TestApp::new().await;
     app.presence(true).await;
     app.refresh_and_price().await;
-    let original = load_price_state(app.state.db_path.clone()).await.unwrap();
+    let original = app.state.rqlite.load_price_state().await.unwrap();
     let old_quotes = &original.snapshot.as_ref().unwrap().sources;
     assert!(
         old_quotes
@@ -712,7 +721,7 @@ async fn partial_refresh_preserves_failed_quote_observation_and_health_survives_
         app.presence(true).await;
         let (_, data) = app.refresh_and_price().await;
         assert_eq!(data["refresh_succeeded"], true);
-        let stored = load_price_state(app.state.db_path.clone()).await.unwrap();
+        let stored = app.state.rqlite.load_price_state().await.unwrap();
         let quotes = &stored.snapshot.as_ref().unwrap().sources;
         assert_eq!(quotes[0], old_quotes[0]);
         assert!(
@@ -728,10 +737,10 @@ async fn partial_refresh_preserves_failed_quote_observation_and_health_survives_
             data["provider_health"]
         );
     }
-    let before_restart = load_price_state(app.state.db_path.clone()).await.unwrap();
+    let before_restart = app.state.rqlite.load_price_state().await.unwrap();
     app.restart().await;
     assert_eq!(
-        load_price_state(app.state.db_path.clone()).await.unwrap(),
+        app.state.rqlite.load_price_state().await.unwrap(),
         before_restart
     );
     let (_, dormant) = app.refresh_and_price().await;
@@ -746,7 +755,7 @@ async fn partial_refresh_preserves_failed_quote_observation_and_health_survives_
         .provider(UpstreamSource::CoinGecko)
         .set_response(FixtureResponse::json(json!({"bitcoin": {"usd": 123456}})));
     app.refresh_and_price().await;
-    let recovered = load_price_state(app.state.db_path.clone()).await.unwrap();
+    let recovered = app.state.rqlite.load_price_state().await.unwrap();
     assert_eq!(
         recovered.snapshot.unwrap().sources[0].last_success_at_unix,
         Some(TEST_NOW + 30)
@@ -761,19 +770,14 @@ async fn partial_refresh_preserves_failed_quote_observation_and_health_survives_
 
 #[tokio::test]
 async fn health_write_failure_rolls_back_quotes_and_all_health_updates() {
-    use crate::storage::load_price_state;
-
     for health_only in [false, true] {
         let app = TestApp::new().await;
         app.presence(true).await;
         app.refresh_and_price().await;
-        let conn = rusqlite::Connection::open(&app.state.db_path).unwrap();
-        conn.execute_batch(
-            "CREATE TRIGGER reject_health BEFORE UPDATE ON provider_health
-             WHEN NEW.source = 'Gemini'
-             BEGIN SELECT RAISE(ABORT, 'private health error at /private/prices.db'); END;",
-        )
-        .unwrap();
+        app.rqlite.set_fail_health_source(Some((
+            "Gemini",
+            "private health error at /private/prices.db",
+        )));
         if health_only {
             for source in UpstreamSource::ALL {
                 app.upstreams
@@ -781,8 +785,11 @@ async fn health_write_failure_rolls_back_quotes_and_all_health_updates() {
                     .set_response(FixtureResponse::json(json!({})));
             }
         }
-        let before = load_price_state(app.state.db_path.clone()).await.unwrap();
-        let bytes = std::fs::read(&app.state.db_path).unwrap();
+        let price_tables = |d: crate::test_support::MockRqliteData| {
+            (d.snapshot_meta, d.source_quotes, d.provider_health)
+        };
+        let before = app.state.rqlite.load_price_state().await.unwrap();
+        let snapshot_before = price_tables(app.rqlite.snapshot_data());
         app.clock.advance(Duration::from_secs(10));
         app.presence(false).await;
         app.presence(true).await;
@@ -794,22 +801,21 @@ async fn health_write_failure_rolls_back_quotes_and_all_health_updates() {
                 .contains("Failed to store refreshed price data")
         );
         assert!(!failed.to_string().contains("private"));
-        assert_eq!(
-            load_price_state(app.state.db_path.clone()).await.unwrap(),
-            before
-        );
-        assert_eq!(std::fs::read(&app.state.db_path).unwrap(), bytes);
+        assert_eq!(app.state.rqlite.load_price_state().await.unwrap(), before);
+        assert_eq!(price_tables(app.rqlite.snapshot_data()), snapshot_before);
         assert_eq!(app.upstreams.request_counts(), [2; 4]);
         app.refresh_and_price().await;
         assert_eq!(app.upstreams.request_counts(), [2; 4]);
-        conn.execute_batch("DROP TRIGGER reject_health;").unwrap();
+        app.rqlite.set_fail_health_source(None);
         app.clock.advance(Duration::from_secs(10));
         app.presence(false).await;
         app.presence(true).await;
         let (_, retried) = app.refresh_and_price().await;
         assert!(!retried["warnings"].to_string().contains("Failed to store"));
         assert_ne!(
-            load_price_state(app.state.db_path.clone())
+            app.state
+                .rqlite
+                .load_price_state()
                 .await
                 .unwrap()
                 .provider_health,
@@ -838,9 +844,7 @@ async fn total_provider_failure_preserves_quotes_and_persists_every_error() {
                 .provider(source)
                 .set_response(FixtureResponse::json(json!({})));
         }
-        let before = load_latest_snapshot(app.state.db_path.clone())
-            .await
-            .unwrap();
+        let before = app.state.rqlite.load_price_state().await.unwrap().snapshot;
         let (status, data) = app.refresh_and_price().await;
         assert_eq!(
             status,
@@ -852,14 +856,10 @@ async fn total_provider_failure_preserves_quotes_and_persists_every_error() {
         );
         assert_eq!(data["refresh_succeeded"], false);
         assert_eq!(
-            load_latest_snapshot(app.state.db_path.clone())
-                .await
-                .unwrap(),
+            app.state.rqlite.load_price_state().await.unwrap().snapshot,
             before
         );
-        let persisted = crate::storage::load_price_state(app.state.db_path.clone())
-            .await
-            .unwrap();
+        let persisted = app.state.rqlite.load_price_state().await.unwrap();
         assert_eq!(
             serde_json::to_value(&persisted.provider_health).unwrap(),
             data["provider_health"]
@@ -897,12 +897,8 @@ async fn partial_refresh_write_failure_preserves_quotes_and_both_error_types() {
     let app = TestApp::new().await;
     app.presence(true).await;
     let (_, original) = app.refresh_and_price().await;
-    let conn = rusqlite::Connection::open(&app.state.db_path).unwrap();
-    conn.execute_batch(
-        "CREATE TRIGGER reject_snapshot BEFORE INSERT ON price_snapshots
-        BEGIN SELECT RAISE(ABORT, 'private error at /private/fixture.db'); END;",
-    )
-    .unwrap();
+    app.rqlite
+        .set_fail_writes(Some("private error at /private/fixture.db"));
     app.upstreams
         .provider(UpstreamSource::CoinGecko)
         .set_response(FixtureResponse::json(json!({})));
@@ -914,13 +910,16 @@ async fn partial_refresh_write_failure_preserves_quotes_and_both_error_types() {
     app.presence(false).await;
     app.clock.advance(Duration::from_secs(10));
     app.presence(true).await;
-    let before = std::fs::read(&app.state.db_path).unwrap();
+    let price_tables = |d: crate::test_support::MockRqliteData| {
+        (d.snapshot_meta, d.source_quotes, d.provider_health)
+    };
+    let before = price_tables(app.rqlite.snapshot_data());
     let (status, data) = app.refresh_and_price().await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(data["refresh_succeeded"], false);
     assert_eq!(quote_values(&data), quote_values(&original));
     assert_eq!(data["fetched_at_unix"], TEST_NOW);
-    assert_eq!(std::fs::read(&app.state.db_path).unwrap(), before);
+    assert_eq!(price_tables(app.rqlite.snapshot_data()), before);
     assert_eq!(data["warnings"].as_array().unwrap().len(), 2);
     assert!(
         data["warnings"]
@@ -944,7 +943,7 @@ async fn partial_refresh_write_failure_preserves_quotes_and_both_error_types() {
     );
     assert_eq!(app.upstreams.request_counts(), [2; 4]);
 
-    conn.execute_batch("DROP TRIGGER reject_snapshot;").unwrap();
+    app.rqlite.set_fail_writes(None);
     app.upstreams
         .provider(UpstreamSource::CoinGecko)
         .set_response(FixtureResponse::json(json!({"bitcoin": {"usd": 120000}})));
@@ -1018,11 +1017,12 @@ async fn partial_full_refresh_merges_successes_with_retained_quotes() {
     );
     assert_eq!(data["average_price"], 105_150.0);
     assert_eq!(data["spread"], 10_100.0);
-    let refreshed_source: String = rusqlite::Connection::open(&app.state.db_path)
+    let refreshed_source = app
+        .rqlite
+        .snapshot_data()
+        .snapshot_meta
         .unwrap()
-        .query_row("SELECT refreshed_source FROM price_snapshots", [], |row| {
-            row.get(0)
-        })
+        .refreshed_source
         .unwrap();
     assert_eq!(refreshed_source, "partial");
     assert_eq!(data["fetched_at_unix"], TEST_NOW + 10);
@@ -1163,7 +1163,6 @@ async fn completed_client_request_does_not_cancel_background_work_or_its_attempt
     }
     assert!(
         app.state
-            .refresh
             .drain_until(tokio::time::Instant::now())
             .await
             .is_err()
@@ -1214,7 +1213,6 @@ async fn timed_out_refresh_serves_the_previous_snapshot_and_releases_the_lock() 
     );
     assert!(
         app.state
-            .refresh
             .drain_until(tokio::time::Instant::now())
             .await
             .is_ok()
@@ -1226,12 +1224,8 @@ async fn storage_failure_warnings_hide_internal_details() {
     let app = TestApp::new().await;
     app.presence(true).await;
     assert_eq!(app.refresh_and_price().await.0, StatusCode::OK);
-    let conn = rusqlite::Connection::open(&app.state.db_path).unwrap();
-    conn.execute_batch(
-        "CREATE TRIGGER reject_snapshot BEFORE INSERT ON price_snapshots
-        BEGIN SELECT RAISE(ABORT, 'private error at /private/fixture.db'); END;",
-    )
-    .unwrap();
+    app.rqlite
+        .set_fail_writes(Some("private error at /private/fixture.db"));
     app.clock.advance(Duration::from_secs(10));
     let (status, data) = app.refresh_and_price().await;
     assert_eq!(status, StatusCode::OK);
@@ -1422,7 +1416,7 @@ async fn manual_time_expires_presence_without_sleeping() {
     assert_eq!(app.refresh_and_price().await.0, StatusCode::OK);
 
     app.clock.advance(Duration::from_secs(15));
-    assert_eq!(active_viewer_count(&app.state).await, 1);
+    assert_eq!(active_viewer_count(&app.state), 1);
     app.clock.advance(Duration::from_secs(1));
     let (status, data) = app.refresh_and_price().await;
     assert_eq!(status, StatusCode::OK);
@@ -1438,11 +1432,11 @@ async fn presence_ignores_wall_clock_jumps_and_expires_just_after_ttl() {
     app.presence(true).await;
     app.refresh_and_price().await;
     app.clock.set_unix(TEST_NOW + 86_400);
-    assert_eq!(active_viewer_count(&app.state).await, 1);
+    assert_eq!(active_viewer_count(&app.state), 1);
     app.clock.set_unix(TEST_NOW - 86_400);
-    assert_eq!(active_viewer_count(&app.state).await, 1);
+    assert_eq!(active_viewer_count(&app.state), 1);
     app.clock.advance_monotonic(Duration::from_secs(15));
-    assert_eq!(active_viewer_count(&app.state).await, 1);
+    assert_eq!(active_viewer_count(&app.state), 1);
     app.clock.advance_monotonic(Duration::from_nanos(1));
     let (_, expired) = app.refresh_and_price().await;
     assert_eq!(expired["active_viewers"], 0);
@@ -1454,7 +1448,7 @@ async fn presence_ignores_wall_clock_jumps_and_expires_just_after_ttl() {
     assert_eq!(app.refresh_and_price().await.1["refresh_succeeded"], true);
     assert_eq!(app.upstreams.request_counts(), [2; 4]);
     app.presence(false).await;
-    assert_eq!(active_viewer_count(&app.state).await, 0);
+    assert_eq!(active_viewer_count(&app.state), 0);
     app.presence(true).await;
     app.presence(true).await;
     assert_eq!(app.state.presence.generation(), 3);
@@ -1467,35 +1461,31 @@ async fn presence_ignores_wall_clock_jumps_and_expires_just_after_ttl() {
 
 #[tokio::test]
 async fn presence_expiring_during_database_inspection_prevents_dispatch() {
-    use std::{
-        future::{Future, poll_fn},
-        task::Poll,
-    };
-
     let app = TestApp::new().await;
     app.presence(true).await;
     app.refresh_and_price().await;
     app.clock.advance(Duration::from_secs(10));
     // Block cold snapshot inspection after the initial viewer check, before dispatch.
-    app.state.clear_price_cache();
-    let conn = rusqlite::Connection::open(&app.state.db_path).unwrap();
-    conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+    app.state.clear_price_cache().await;
+    let read_gate = app.rqlite.hold_reads();
+    let mut state_rx = app.state.subscribe_state();
     let request = app.refresh_and_price();
     tokio::pin!(request);
-    poll_fn(|cx| {
-        assert!(request.as_mut().poll(cx).is_pending());
-        Poll::Ready(())
-    })
-    .await;
+    tokio::select! {
+        res = state_rx.wait_for(|s| s.price_refreshing) => {
+            res.unwrap();
+        }
+        _ = &mut request => panic!("cold inspection finished while rqlite reads were held"),
+    }
     assert!(
         app.state
-            .refresh
             .drain_until(tokio::time::Instant::now())
             .await
             .is_err()
     );
     app.clock.advance_monotonic(Duration::from_secs(6));
-    conn.execute_batch("COMMIT;").unwrap();
+    app.rqlite.clear_read_hold();
+    read_gate.add_permits(2);
     let (_, data) = request.await;
     assert_eq!(data["active_viewers"], 0);
     assert!(
@@ -1520,7 +1510,7 @@ async fn dispatched_batch_can_finish_after_viewers_expire() {
         _ = &mut request => panic!("batch completed before provider release"),
     }
     app.clock.advance_monotonic(Duration::from_secs(16));
-    assert_eq!(active_viewer_count(&app.state).await, 0);
+    assert_eq!(active_viewer_count(&app.state), 0);
     release.add_permits(1);
     let (_, completed) = request.await;
     assert_eq!(completed["active_viewers"], 0);
@@ -1575,9 +1565,13 @@ async fn held_provider_response_uses_time_at_completion() {
     assert_eq!(data["fetched_age_seconds"], 0);
     assert_eq!(data["refresh_succeeded"], true);
     assert_eq!(app.upstreams.request_counts(), [1; 4]);
-    let snapshot = load_latest_snapshot(app.state.db_path.clone())
+    let snapshot = app
+        .state
+        .rqlite
+        .load_price_state()
         .await
         .unwrap()
+        .snapshot
         .unwrap();
     assert_eq!(snapshot.fetched_at_unix, TEST_NOW + 7);
 }
@@ -1597,19 +1591,21 @@ async fn refresh_merges_the_latest_stored_observations_at_commit_time() {
 
     // A snapshot read before provider I/O is no longer the merge input. Simulate
     // a newer retained observation while the dispatched provider is held.
-    let conn = rusqlite::Connection::open(&app.state.db_path).unwrap();
-    conn.execute(
-        "UPDATE source_prices SET price_usd = 150000, last_success_at_unix = ?1
-         WHERE source = 'Coinbase'",
-        [TEST_NOW + 8],
-    )
-    .unwrap();
+    app.rqlite.mutate_data(|db| {
+        let quote = db.source_quotes.get_mut("Coinbase").unwrap();
+        quote.price_usd = 150000.0;
+        quote.last_success_at_unix = Some(TEST_NOW + 8);
+    });
     release.add_permits(1);
     app.wait_for_refresh().await;
 
-    let stored = load_latest_snapshot(app.state.db_path.clone())
+    let stored = app
+        .state
+        .rqlite
+        .load_price_state()
         .await
         .unwrap()
+        .snapshot
         .unwrap();
     assert_eq!(stored.fetched_at_unix, TEST_NOW + 10);
     let coingecko = &stored.sources[0];
@@ -1630,25 +1626,24 @@ async fn cached_price_reads_serve_from_memory_without_touching_sqlite() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(seeded["status"], "LIVE");
 
-    let conn = rusqlite::Connection::open(&app.state.db_path).unwrap();
-    conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+    let read_gate = app.rqlite.hold_reads();
     let (read_status, cached) = tokio::time::timeout(Duration::from_millis(250), app.price())
         .await
-        .expect("cached /api/price read blocked on SQLite");
+        .expect("cached /api/price read blocked on rqlite");
     assert_eq!(read_status, StatusCode::OK);
     assert_eq!(quote_values(&cached), quote_values(&seeded));
-    conn.execute_batch("COMMIT;").unwrap();
+    app.rqlite.clear_read_hold();
+    read_gate.add_permits(1);
 
-    // GET /health stays live (200) while GET /ready probes SQLite directly (503).
-    let moved = app.state.db_path.with_extension("moved");
-    std::fs::rename(&app.state.db_path, &moved).unwrap();
+    // GET /health stays live (200) while GET /ready probes rqlite directly (503).
+    app.rqlite.set_available(false);
     let (health_status, _) = app.request(axum::http::Method::GET, "/health", None).await;
     assert_eq!(health_status, StatusCode::OK);
     let (ready_status, _) = app.request(axum::http::Method::GET, "/ready", None).await;
     assert_eq!(ready_status, StatusCode::SERVICE_UNAVAILABLE);
     let (still_cached_status, _) = app.price().await;
     assert_eq!(still_cached_status, StatusCode::OK);
-    std::fs::rename(&moved, &app.state.db_path).unwrap();
+    app.rqlite.set_available(true);
 }
 
 #[tokio::test]
@@ -1688,4 +1683,82 @@ async fn cold_start_incremental_commit_publishes_first_quote_while_slow_provider
     assert_eq!(final_body["status"], "LIVE");
     assert_eq!(final_body["sources"].as_array().unwrap().len(), 4);
     assert_eq!(app.upstreams.request_counts(), [1; 4]);
+}
+
+#[tokio::test]
+async fn quorum_loss_falls_back_to_stale_local_rqlite_reads_and_blocks_ready() {
+    let app = TestApp::new().await;
+    app.presence(true).await;
+    let (status, seeded) = app.refresh_and_price().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(seeded["status"], "LIVE");
+
+    // Simulate Raft quorum loss: weak reads and writes fail with 503, but level=none local reads succeed.
+    app.rqlite.set_quorum_lost(true);
+    let (health_status, _) = app.request(axum::http::Method::GET, "/health", None).await;
+    assert_eq!(health_status, StatusCode::OK);
+    let (ready_status, _) = app.request(axum::http::Method::GET, "/ready", None).await;
+    assert_eq!(ready_status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // Clear the local in-memory cache so StateActor must perform a cold read against rqlite.
+    app.state.clear_price_cache().await;
+    let (fallback_status, fallback_body) = app.price().await;
+    assert_eq!(fallback_status, StatusCode::OK);
+    assert_eq!(quote_values(&fallback_body), quote_values(&seeded));
+    app.rqlite.set_quorum_lost(false);
+}
+
+#[tokio::test]
+async fn refresh_lease_and_pod_presence_coordinate_across_two_tracker_instances() {
+    let app = TestApp::new().await;
+    let pod_b_config = crate::config::RuntimeConfig {
+        rqlite_url: app.rqlite.url(),
+        instance_id: "test-pod-b".to_string(),
+        ..Default::default()
+    };
+    let pod_b = crate::state::AppState::with_dependencies(
+        app.state.client.clone(),
+        app.state.rqlite.clone(),
+        app.upstreams.endpoints(),
+        app.clock.clone(),
+    )
+    .with_config(pod_b_config);
+
+    // Viewer connects to pod-a and seeds initial prices; after cluster sync, pod-b observes 1 cluster viewer and the snapshot.
+    app.presence(true).await;
+    assert_eq!(app.refresh_and_price().await.0, StatusCode::OK);
+    let rx_b = pod_b.subscribe_state();
+    app.state.trigger_cluster_sync();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        pod_b.trigger_cluster_sync();
+        if active_viewer_count(&pod_b) == 1
+            && rx_b
+                .borrow()
+                .price_state
+                .as_ref()
+                .is_some_and(|s| s.snapshot.is_some())
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pod-b did not observe pod-a viewer presence and price snapshot via rqlite"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(active_viewer_count(&pod_b), 1);
+
+    // Advance 10s and acquire the prices lease on pod-b first; pod-a must respect the lease and not double-poll upstreams.
+    app.clock.advance(Duration::from_secs(10));
+    let acquired = pod_b
+        .rqlite
+        .try_acquire_lease("prices", "test-pod-b", TEST_NOW + 10, 15)
+        .await
+        .unwrap();
+    assert!(acquired.is_some());
+    let counts_before = app.upstreams.request_counts();
+    let (status, _) = app.refresh_and_price().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(app.upstreams.request_counts(), counts_before);
 }

@@ -5,36 +5,42 @@ The price response types are defined in
 types are in [`src/presence.rs`](../src/presence.rs), with HTTP routing and
 behavior in [`src/handlers.rs`](../src/handlers.rs), [`src/news.rs`](../src/news.rs),
 and [`src/ui.rs`](../src/ui.rs).
-SQLite schema version 1 stores observations and provider health atomically.
-Responses evaluate per-source freshness, status, coverage, and aggregates at
-request time in [`src/freshness.rs`](../src/freshness.rs); persisted snapshot
-summaries are not reused. Serialization and route tests verify the wire format
-and runtime behavior. This is the current reference; historical P1–P3 phase
-names and implementation evidence are in
+`rqlite` schema version 1 ([`src/rqlite.rs`](../src/rqlite.rs)) stores
+observations, provider health, RSS cache rows, refresh leases, and pod viewer
+counts atomically via single-request `POST /db/request?transaction&associative`
+batches. Responses evaluate per-source freshness, status, coverage, and
+aggregates at request time in [`src/freshness.rs`](../src/freshness.rs);
+persisted snapshot summaries are not reused. Serialization and route tests
+verify the wire format and runtime behavior. This is the current reference;
+historical P1–P3 phase names and implementation evidence are in
 [the archived audit](archive/audit-history.md).
 
-## Schema migration
+## Schema initialization and tables
 
-Startup migrates unversioned databases (`PRAGMA user_version = 0`) to version 1
-inside one immediate transaction. This includes the older schema without
-`refreshed_source`, new observation columns, provider health initialization,
-latest-only pruning, and the version update. A failure rolls back all these
-changes. Unsupported versions are rejected before schema or retention changes.
+Startup initializes schema version 1 inside one `rqlite` write transaction
+(`schema_meta`, `snapshot_meta`, `source_quotes`, `provider_health`,
+`news_cache`, `refresh_leases`, and `pod_presence`), seeding `unknown` health
+rows for all four configured providers and verifying `schema_version = 1`.
+Unsupported schema versions are rejected before serving traffic.
 
-`source_prices` gains nullable `last_success_at_unix` and non-null `quote_kind`
-(default `unknown`). Migrated provider names determine known kinds; all legacy
-observation timestamps remain null. `provider_health` is keyed by provider name
-and stores `attempt_outcome`, nullable `attempted_at_unix`, `error_category`,
-`error_message`, and `http_status`. Constraints enforce the documented outcome
-and error combinations. Health is independent of snapshot deletion and starts
-as unknown for all four configured providers, even in an empty database.
+`source_quotes` is keyed by provider `source` and stores `price_usd`, nullable
+`last_success_at_unix`, and non-null `quote_kind` (`aggregate`, `spot`,
+`last_trade`, `bid`, or `unknown`). Monotonic upserts ensure a newer observation
+timestamp cannot be overwritten by an out-of-order stale write. `provider_health`
+is keyed by provider name and stores `attempt_outcome`, nullable
+`attempted_at_unix`, `error_category`, `error_message`, and `http_status`.
+Constraints enforce the documented outcome and error combinations. Health is
+independent of quote rows and starts as `unknown` for all four configured
+providers, even in an empty store.
 
-Repeat startup preserves version-1 metadata and applies the existing latest-only
-retention policy. Normal refreshes now persist each successful provider's own
-observation time and quote kind, alongside outcomes for all attempted providers.
-An all-failure batch updates health without rewriting quote rows or snapshot
-metadata. Reading snapshot metadata, quotes, and provider health uses one
-transaction, even when only failure health exists in an otherwise empty database.
+Repeat startup preserves version-1 metadata and bounded singleton/keyed rows
+(`< 20` rows total). Normal refreshes persist each successful provider's own
+observation time and quote kind alongside outcomes for all attempted providers
+and return the committed state in the same `/db/request?transaction` round-trip.
+An all-failure batch updates `provider_health` without rewriting `source_quotes`
+or `snapshot_meta`. Reading snapshot metadata, quotes, and provider health uses
+one consistent `/db/request?level=weak&associative` batch (falling back to
+`level=none` local reads only during Raft quorum loss).
 
 ## Persisted observations
 
@@ -45,7 +51,7 @@ provider. It has `source` (the existing provider name), `price_usd` (a number),
 `last_success_at_unix` records when this application received and validated that
 provider's successful result, in Unix seconds. It is an application observation
 time, not an exchange trade timestamp. Capture it per provider, not when the
-batch finishes or SQLite saves the merged snapshot. Replacing another provider's
+batch finishes or `rqlite` saves the merged snapshot. Replacing another provider's
 quote never changes it. A failed request also never changes it.
 
 Legacy rows migrate with a null last-success timestamp. Never derive that time
@@ -104,10 +110,10 @@ Snapshot `fetched_at_unix`, saved averages/spreads, batch warnings, and refreshe
 source metadata remain persistence metadata. They must not be interpreted as
 current per-source freshness. A batch with only provider failures updates health
 without advancing the quote snapshot timestamp. Quotes and health are read
-together in one SQLite transaction. Storage accepts new observations and health,
-merges retained quotes under the write transaction, and derives snapshot summaries,
-warnings, and refreshed-source metadata there. Refresh callers do not supply a
-previous snapshot or computed persistence fields.
+together in one `rqlite` batch. Storage accepts new observations and health,
+merges retained quotes inside the `/db/request?transaction` batch, and derives
+batch warnings and refreshed-source metadata there. Refresh callers do not supply
+a previous snapshot or computed persistence fields.
 
 ## Computed response fields
 
@@ -215,25 +221,26 @@ price work through its commit within the same configured HTTP shutdown budget.
 
 ## Other HTTP routes
 
-- **`GET /api/news`** ([`src/news.rs`](../src/news.rs)): Serves an in-memory
-  server-parsed Bitcoin.com RSS cache
+- **`GET /api/news`** ([`src/news.rs`](../src/news.rs)): Serves a
+  server-parsed Bitcoin.com RSS cache published over `tokio::sync::watch` and
+  persisted to `rqlite`
   (`{"items": [{"title": "...", "link": "...", "pub_date": "..." | null}, ...], "stale": bool, "refreshing": bool}`,
-  trimmed to at most 30 validated `http`/`https` headline items).
-  Returns HTTP `200` when cached items are present (including stale cache, adding
-  `Cloudflare-CDN-Cache-Control: public, max-age=60, stale-while-revalidate=240`
-  when fresh) or `503` when empty; adds `Retry-After: 1` whenever a single
-  background refresh (12-second timeout, 2 MiB body cap, 5-minute
+  trimmed to at most 30 validated `http`/`https` headline items,
+  `Cache-Control: no-store`). Returns HTTP `200` when cached items are present
+  (including stale cache) or `503` when empty; adds `Retry-After: 1` whenever a
+  single background refresh (12-second timeout, 2 MiB body cap, 5-minute
   refresh/failure interval) is in flight on an empty cache.
-- **`GET /health`** ([`src/handlers.rs`](../src/handlers.rs)): Verifies SQLite
-  readability without activating viewers, calling upstream providers, or
-  creating a missing database. Returns `200` `{"status": "ok"}` or `503`
-  `{"status": "unavailable"}`.
+- **`GET /health` and `GET /ready`** ([`src/handlers.rs`](../src/handlers.rs)):
+  `GET /health` verifies HTTP process liveness (`200` `{"status": "ok"}`) without
+  contacting `rqlite`. `GET /ready` verifies `rqlite` `level=weak` leader
+  readability and schema version `1` without activating viewers or calling
+  upstream providers, returning `200` `{"status": "ok"}` or `503`
+  `{"status": "unavailable"}` (including once graceful shutdown begins).
 - **`GET /`, `GET /assets/dashboard.<sha256-16>.{css,js}`, `GET /assets/dashboard.{css,js}`**
   ([`src/ui.rs`](../src/ui.rs)): `GET /` server-renders the current cached price
   and headlines plus an OWASP-escaped inert `<script id="initial-state" type="application/json">`
-  block under strict CSP (`Cache-Control: no-store`, `Link: rel=preload` for the
-  hashed CSS/JS assets, and `Cloudflare-CDN-Cache-Control: public, max-age=2, stale-while-revalidate=5`
-  when `LIVE` and not refreshing). Hashed `/assets/dashboard.<sha256-16>.{css,js}`
+  block under strict CSP (`Cache-Control: no-store` and `Link: rel=preload` for
+  the hashed CSS/JS assets). Hashed `/assets/dashboard.<sha256-16>.{css,js}`
   routes return `Cache-Control: public, max-age=31536000, immutable` and weak
   ETags (`304 Not Modified` on `If-None-Match`); mismatched hashes return `404`
   with `Cache-Control: no-store`. Legacy `/assets/dashboard.{css,js}` routes

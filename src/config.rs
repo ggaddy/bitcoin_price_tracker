@@ -1,4 +1,4 @@
-use std::{path::PathBuf, time::Duration};
+use std::time::Duration;
 
 use reqwest::{Client, ClientBuilder};
 
@@ -8,9 +8,23 @@ pub(crate) const VIEWER_TTL_SECONDS: i64 = 15;
 pub(crate) const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const UPSTREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const UPSTREAM_BODY_LIMIT: usize = 64 * 1024;
+pub(crate) const RQLITE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const RQLITE_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+pub(crate) const DEFAULT_RQLITE_URL: &str = "http://127.0.0.1:4001";
 
 pub(crate) fn upstream_client_builder() -> ClientBuilder {
     bounded_client_builder().https_only(true)
+}
+
+pub(crate) fn rqlite_client_builder() -> ClientBuilder {
+    // Cluster-internal rqlite communication runs over Cilium WireGuard HTTP
+    // without proxy environment inheritance or redirect following.
+    Client::builder()
+        .user_agent("bitcoin-price-tracker/0.1")
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .connect_timeout(RQLITE_CONNECT_TIMEOUT)
+        .timeout(RQLITE_REQUEST_TIMEOUT)
 }
 
 fn bounded_client_builder() -> ClientBuilder {
@@ -43,15 +57,37 @@ impl Default for UpstreamEndpoints {
     }
 }
 
-pub(crate) fn database_path() -> PathBuf {
-    std::env::var("DATABASE_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("data/bitcoin_prices.db"))
+pub(crate) fn validate_rqlite_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .ok_or_else(|| {
+            "RQLITE_URL must start with http:// or https://, for example http://127.0.0.1:4001"
+                .to_string()
+        })?;
+    if rest.is_empty() || rest.starts_with('/') || rest.chars().any(char::is_whitespace) {
+        return Err(
+            "RQLITE_URL must include a valid host and optional port, for example http://127.0.0.1:4001"
+                .to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+fn default_instance_id() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty() && value.len() <= 128)
+        .unwrap_or_else(|| format!("tracker-{}", std::process::id()))
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct RuntimeConfig {
     pub(crate) bind_address: std::net::SocketAddr,
+    pub(crate) rqlite_url: String,
+    pub(crate) instance_id: String,
     pub(crate) max_viewers: usize,
     pub(crate) requests_per_second: usize,
     pub(crate) concurrency: usize,
@@ -64,6 +100,8 @@ impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
             bind_address: "0.0.0.0:3000".parse().unwrap(),
+            rqlite_url: DEFAULT_RQLITE_URL.to_string(),
+            instance_id: default_instance_id(),
             max_viewers: 1000,
             requests_per_second: 250,
             concurrency: 64,
@@ -105,6 +143,15 @@ impl RuntimeConfig {
                         .to_string()
                 })
         })?;
+        let rqlite_url = get("RQLITE_URL").map_or_else(
+            || Ok(defaults.rqlite_url.clone()),
+            |value| validate_rqlite_url(&value),
+        )?;
+        let instance_id = get("INSTANCE_ID")
+            .or_else(|| get("HOSTNAME"))
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty() && value.len() <= 128)
+            .unwrap_or(defaults.instance_id);
         let background_refresh = get("BACKGROUND_REFRESH").map_or(
             Ok(defaults.background_refresh),
             |value| match value.trim().to_ascii_lowercase().as_str() {
@@ -115,6 +162,8 @@ impl RuntimeConfig {
         )?;
         Ok(Self {
             bind_address,
+            rqlite_url,
+            instance_id,
             max_viewers: positive(&get, "MAX_VIEWERS", defaults.max_viewers, 100_000)?,
             requests_per_second: positive(
                 &get,
@@ -143,6 +192,7 @@ mod runtime_tests {
     fn operational_config_validates_bounds_and_addresses() {
         let defaults = RuntimeConfig::parse(|_| None).unwrap();
         assert_eq!(defaults.max_viewers, 1000);
+        assert_eq!(defaults.rqlite_url, "http://127.0.0.1:4001");
         for key in [
             "MAX_VIEWERS",
             "REQUESTS_PER_SECOND",
@@ -160,6 +210,24 @@ mod runtime_tests {
                     .is_err()
             );
         }
+        for bad_url in [
+            "",
+            "ftp://localhost:4001",
+            "http://",
+            "http://bad host:4001",
+        ] {
+            assert!(
+                RuntimeConfig::parse(|key| (key == "RQLITE_URL").then(|| bad_url.into())).is_err()
+            );
+        }
+        let custom_url = RuntimeConfig::parse(|key| {
+            (key == "RQLITE_URL").then(|| "http://rqlite.bitcoin.svc.cluster.local:4001/".into())
+        })
+        .unwrap();
+        assert_eq!(
+            custom_url.rqlite_url,
+            "http://rqlite.bitcoin.svc.cluster.local:4001"
+        );
         let ipv6 = RuntimeConfig::parse(|key| (key == "BIND_ADDRESS").then(|| "[::1]:4000".into()))
             .unwrap();
         assert_eq!(ipv6.bind_address.port(), 4000);

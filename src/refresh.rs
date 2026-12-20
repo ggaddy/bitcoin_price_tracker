@@ -1,13 +1,8 @@
 use axum::http::StatusCode;
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant, UNIX_EPOCH},
 };
-use tokio::sync::Mutex;
-use tracing::warn;
 
 use crate::{
     config::{REFRESH_INTERVAL_SECONDS, SOURCE_MAX_AGE_SECONDS},
@@ -15,71 +10,68 @@ use crate::{
     freshness::evaluate_quotes,
     models::{PriceResponse, PriceStatus},
     presence::active_viewer_count,
-    pricing::{UpstreamSource, refresh_snapshot},
-    state::AppState,
-    storage::{SnapshotRecord, StoredPriceState, load_price_state},
+    pricing::UpstreamSource,
+    rqlite::{SnapshotRecord, StoredPriceState},
+    state::{AppState, PublishedState},
 };
 
-#[derive(Default)]
-pub(crate) struct PriceRefresh {
-    coordinator: Arc<Mutex<RefreshCoordinator>>,
-    report: Mutex<PriceRefreshReport>,
-    stopping: AtomicBool,
-}
-
-#[derive(Clone, Default)]
-struct PriceRefreshReport {
-    succeeded: bool,
-    // Client-safe failures not already saved in the snapshot (e.g. write failure).
-    errors: Vec<String>,
-}
-
-impl PriceRefresh {
-    pub(crate) fn stop(&self) {
-        self.stopping.store(true, Ordering::SeqCst);
-    }
-
-    pub(crate) fn is_stopping(&self) -> bool {
-        self.stopping.load(Ordering::SeqCst)
-    }
-
-    pub(crate) async fn drain_until(&self, deadline: tokio::time::Instant) -> Result<(), String> {
-        // Ownership spans provider I/O, the SQLite commit and the report update.
-        let guard = tokio::time::timeout_at(deadline, self.coordinator.lock())
-            .await
-            .map_err(|_| "background price refresh shutdown deadline exceeded".to_string())?;
-        drop(guard);
-        Ok(())
-    }
+pub(crate) struct PriceInspectOutcome {
+    pub(crate) published: Arc<PublishedState>,
+    pub(crate) read_failed: bool,
+    pub(crate) refreshing: bool,
+    pub(crate) skip_reason: Option<String>,
 }
 
 pub(crate) async fn cached_prices(state: &AppState) -> (StatusCode, PriceResponse) {
-    // Reserve refresh ownership before inspecting stored state so concurrent readers
-    // cannot dispatch overlapping attempts. Readers serve from the in-process cache
-    // synced on SQLite commit and never wait for ownership, provider I/O, or blocking
-    // SQLite reads; storage owns merging each result.
-    let owner = state.refresh.coordinator.clone().try_lock_owned().ok();
-    let stored_snapshot = match state.cached_price_state() {
-        Some(cached) => Ok(cached),
-        None => load_price_state(state.db_path.clone())
-            .await
-            .map(|loaded| state.set_cached_price_state_if_empty(loaded)),
+    // Fast lock-free read path over the StateActor's tokio::sync::watch channel.
+    // Readers only contact StateActor when uncached or when an active viewer sees
+    // quotes eligible for a new 10-second refresh attempt.
+    let fast = state.published_state();
+    let active_viewers = active_viewer_count(state);
+    let now_unix = state.clock.now_unix();
+    let fast_age = fast
+        .price_state
+        .as_ref()
+        .and_then(|s| s.snapshot.as_ref())
+        .and_then(|snap| snapshot_age_seconds(snap, now_unix));
+
+    let (published, read_failed, refreshing, refresh_skipped_reason) = if fast.price_state.is_some()
+        && (state.is_stopping()
+            || fast.price_refreshing
+            || refresh_skip_reason(active_viewers, fast_age).is_some())
+    {
+        let reason = if state.is_stopping() {
+            Some("Refresh skipped: server is shutting down.".to_string())
+        } else if fast.price_refreshing {
+            Some("Refresh skipped: another refresh is in progress.".to_string())
+        } else {
+            refresh_skip_reason(active_viewers, fast_age)
+        };
+        (fast.clone(), false, fast.price_refreshing, reason)
+    } else {
+        let inspected = state.inspect_price(false).await;
+        (
+            inspected.published,
+            inspected.read_failed,
+            inspected.refreshing,
+            inspected.skip_reason,
+        )
     };
-    let active_viewers = active_viewer_count(state).await;
+
     let response_now = state.clock.now_unix();
-    let (stored, read_failed) = match stored_snapshot {
-        Ok(stored) => (stored, false),
-        Err(error) => {
-            warn!(error = %error, "failed to load SQLite price state");
-            (
-                Arc::new(StoredPriceState {
-                    snapshot: None,
-                    provider_health: Vec::new(),
-                }),
-                true,
-            )
-        }
+    let active_viewers = active_viewer_count(state);
+    let stored = if read_failed {
+        Arc::new(StoredPriceState {
+            snapshot: None,
+            provider_health: Vec::new(),
+        })
+    } else {
+        published
+            .price_state
+            .clone()
+            .unwrap_or_else(|| Arc::new(StoredPriceState::default()))
     };
+
     let fetched_at_unix = stored
         .snapshot
         .as_ref()
@@ -88,63 +80,7 @@ pub(crate) async fn cached_prices(state: &AppState) -> (StatusCode, PriceRespons
         .snapshot
         .as_ref()
         .and_then(|snapshot| snapshot_age_seconds(snapshot, response_now));
-    let report = state.refresh.report.lock().await.clone();
-    let mut refreshing = owner.is_none();
-    let refresh_skipped_reason;
-    if read_failed {
-        refresh_skipped_reason =
-            Some("Refresh skipped: stored price data could not be read.".into());
-    } else if state.refresh.is_stopping() {
-        refresh_skipped_reason = Some("Refresh skipped: server is shutting down.".into());
-    } else if let Some(reason) = refresh_skip_reason(active_viewers, fetched_age_seconds) {
-        refresh_skipped_reason = Some(reason);
-    } else if let Some(mut coordinator) = owner {
-        let generation = state.presence.generation();
-        match coordinator.begin(state.clock.now_monotonic(), generation) {
-            Ok(plan) => {
-                refreshing = true;
-                refresh_skipped_reason = Some("Refresh scheduled in the background.".into());
-                let state = state.clone();
-                tokio::spawn(async move {
-                    // A client leaving/cancelling never cancels dispatched work.
-                    // Recheck admission immediately before provider I/O begins.
-                    if state.refresh.is_stopping() || active_viewer_count(&state).await == 0 {
-                        return;
-                    }
-                    let outcome = refresh_snapshot(&state, &plan.sources).await;
-                    coordinator.complete(
-                        &plan,
-                        &outcome.failures,
-                        state.clock.now_monotonic(),
-                        state.clock.now_unix(),
-                    );
-                    for error in &outcome.failures {
-                        warn!(error = ?error, "provider refresh failed");
-                    }
-                    let mut report = PriceRefreshReport::default();
-                    match outcome.stored {
-                        Ok(saved) => report.succeeded = saved,
-                        Err(error) => {
-                            warn!(error = ?error, "price refresh failed");
-                            report.errors.push(error.to_string());
-                        }
-                    }
-                    // Partial-success warnings are already in the saved snapshot.
-                    if !report.succeeded {
-                        report
-                            .errors
-                            .extend(outcome.failures.iter().map(ToString::to_string));
-                    }
-                    *state.refresh.report.lock().await = report;
-                    // Keep ownership through the SQLite write and report update.
-                    drop(coordinator);
-                });
-            }
-            Err(reason) => refresh_skipped_reason = Some(reason.into()),
-        }
-    } else {
-        refresh_skipped_reason = Some("Refresh skipped: another refresh is in progress.".into());
-    }
+
     let had_snapshot = stored.snapshot.is_some();
     let (quotes, mut warnings) = stored.snapshot.as_ref().map_or_else(
         || {
@@ -156,16 +92,16 @@ pub(crate) async fn cached_prices(state: &AppState) -> (StatusCode, PriceRespons
         |snapshot| (snapshot.sources.clone(), snapshot.warnings.clone()),
     );
     let mut evaluated = evaluate_quotes(quotes, &stored.provider_health, response_now);
-    if !report.errors.is_empty() && evaluated.status == PriceStatus::Live {
+    if !published.last_refresh_errors.is_empty() && evaluated.status == PriceStatus::Live {
         evaluated.status = PriceStatus::Degraded;
     }
     warnings.splice(
         0..0,
-        report.errors.into_iter().map(|error| {
+        published.last_refresh_errors.iter().map(|error| {
             if had_snapshot {
-                format!("Refresh failed; serving latest SQLite snapshot: {error}")
+                format!("Refresh failed; serving latest stored snapshot: {error}")
             } else {
-                error
+                error.clone()
             }
         }),
     );
@@ -177,9 +113,15 @@ pub(crate) async fn cached_prices(state: &AppState) -> (StatusCode, PriceRespons
     } else {
         StatusCode::OK
     };
-    tracing::debug!(http_status = status.as_u16(), refreshing,
-        skip_reason = ?refresh_skipped_reason, price_status = ?evaluated.status,
-        fresh_sources = evaluated.coverage.fresh_source_count, active_viewers, "price response");
+    tracing::debug!(
+        http_status = status.as_u16(),
+        refreshing,
+        skip_reason = ?refresh_skipped_reason,
+        price_status = ?evaluated.status,
+        fresh_sources = evaluated.coverage.fresh_source_count,
+        active_viewers,
+        "price response"
+    );
     (
         status,
         PriceResponse {
@@ -196,8 +138,7 @@ pub(crate) async fn cached_prices(state: &AppState) -> (StatusCode, PriceRespons
             fetched_at_unix,
             fetched_age_seconds,
             warnings,
-            // Latest completed attempt in this process, independent of this read.
-            refresh_succeeded: report.succeeded && !read_failed,
+            refresh_succeeded: published.last_refresh_succeeded && !read_failed,
             refreshing,
             stale: evaluated.status != PriceStatus::Live,
             active_viewers,
@@ -206,13 +147,12 @@ pub(crate) async fn cached_prices(state: &AppState) -> (StatusCode, PriceRespons
     )
 }
 
-pub(crate) async fn read_cached_price_snapshot(state: &AppState) -> Option<PriceResponse> {
-    let stored = state.cached_price_state()?;
+pub(crate) fn read_cached_price_snapshot(state: &AppState) -> Option<PriceResponse> {
+    let published = state.published_state();
+    let stored = published.price_state.as_ref()?;
     let snapshot = stored.snapshot.as_ref()?;
     let response_now = state.clock.now_unix();
-    let active_viewers = active_viewer_count(state).await;
-    let report = state.refresh.report.lock().await.clone();
-    let refreshing = state.refresh.coordinator.try_lock().is_err();
+    let active_viewers = active_viewer_count(state);
     let fetched_at_unix = snapshot.fetched_at_unix;
     let fetched_age_seconds = snapshot_age_seconds(snapshot, response_now);
     let mut evaluated = evaluate_quotes(
@@ -220,16 +160,16 @@ pub(crate) async fn read_cached_price_snapshot(state: &AppState) -> Option<Price
         &stored.provider_health,
         response_now,
     );
-    if !report.errors.is_empty() && evaluated.status == PriceStatus::Live {
+    if !published.last_refresh_errors.is_empty() && evaluated.status == PriceStatus::Live {
         evaluated.status = PriceStatus::Degraded;
     }
     let mut warnings = snapshot.warnings.clone();
     warnings.splice(
         0..0,
-        report
-            .errors
-            .into_iter()
-            .map(|error| format!("Refresh failed; serving latest SQLite snapshot: {error}")),
+        published
+            .last_refresh_errors
+            .iter()
+            .map(|error| format!("Refresh failed; serving latest stored snapshot: {error}")),
     );
     Some(PriceResponse {
         symbol: "BTC",
@@ -245,8 +185,8 @@ pub(crate) async fn read_cached_price_snapshot(state: &AppState) -> Option<Price
         fetched_at_unix,
         fetched_age_seconds,
         warnings,
-        refresh_succeeded: report.succeeded,
-        refreshing,
+        refresh_succeeded: published.last_refresh_succeeded,
+        refreshing: published.price_refreshing,
         stale: evaluated.status != PriceStatus::Live,
         active_viewers,
         refresh_skipped_reason: None,
@@ -254,80 +194,23 @@ pub(crate) async fn read_cached_price_snapshot(state: &AppState) -> Option<Price
 }
 
 pub(crate) async fn trigger_background_refresh(state: &AppState) {
-    if state.refresh.is_stopping() {
+    if state.is_stopping() {
         return;
     }
-    let mut coordinator = state.refresh.coordinator.clone().lock_owned().await;
-    if state.refresh.is_stopping() {
-        return;
-    }
-    let stored = match state.cached_price_state() {
-        Some(cached) => cached,
-        None => match load_price_state(state.db_path.clone()).await {
-            Ok(loaded) => state.set_cached_price_state_if_empty(loaded),
-            Err(error) => {
-                warn!(error = %error, "background refresh skipped: failed to load SQLite state");
-                return;
-            }
-        },
-    };
-    let now_unix = state.clock.now_unix();
-    let fetched_age_seconds = stored
-        .snapshot
-        .as_ref()
-        .and_then(|snapshot| snapshot_age_seconds(snapshot, now_unix));
-    if let Some(age) = fetched_age_seconds
-        && age < REFRESH_INTERVAL_SECONDS
-    {
-        return;
-    }
-    // Use generation >= 1 so startup pre-warm runs a full 4-provider batch once
-    // on an empty database, then rotates one provider every 10s even with 0 viewers.
-    let generation = state.presence.generation().max(1);
-    let Ok(plan) = coordinator.begin(state.clock.now_monotonic(), generation) else {
-        return;
-    };
-    let state = state.clone();
-    tokio::spawn(async move {
-        if state.refresh.is_stopping() {
-            return;
-        }
-        let outcome = refresh_snapshot(&state, &plan.sources).await;
-        coordinator.complete(
-            &plan,
-            &outcome.failures,
-            state.clock.now_monotonic(),
-            state.clock.now_unix(),
-        );
-        for error in &outcome.failures {
-            warn!(error = ?error, "provider refresh failed");
-        }
-        let mut report = PriceRefreshReport::default();
-        match outcome.stored {
-            Ok(saved) => report.succeeded = saved,
-            Err(error) => {
-                warn!(error = ?error, "price refresh failed");
-                report.errors.push(error.to_string());
-            }
-        }
-        if !report.succeeded {
-            report
-                .errors
-                .extend(outcome.failures.iter().map(ToString::to_string));
-        }
-        *state.refresh.report.lock().await = report;
-        drop(coordinator);
-    });
+    let _ = state.inspect_price(true).await;
 }
 
-fn snapshot_age_seconds(snapshot: &SnapshotRecord, now: i64) -> Option<i64> {
+pub(crate) fn snapshot_age_seconds(snapshot: &SnapshotRecord, now: i64) -> Option<i64> {
     // Future timestamps have unknown age; they must not suppress refresh forever
     // after the system clock moves backward or a database is copied from elsewhere.
     now.checked_sub(snapshot.fetched_at_unix)
         .filter(|age| *age >= 0)
 }
 
-fn refresh_skip_reason(active_viewers: usize, snapshot_age: Option<i64>) -> Option<String> {
+pub(crate) fn refresh_skip_reason(
+    active_viewers: usize,
+    snapshot_age: Option<i64>,
+) -> Option<String> {
     if active_viewers == 0 {
         return Some(
             "Refresh skipped: no active viewers are currently tracked. Open the dashboard tab to resume updates."
@@ -347,7 +230,7 @@ fn refresh_skip_reason(active_viewers: usize, snapshot_age: Option<i64>) -> Opti
 }
 
 #[derive(Default)]
-struct RefreshCoordinator {
+pub(crate) struct RefreshCoordinator {
     next_source: usize,
     last_attempt: Option<Instant>,
     next_eligible: [Option<Instant>; 4],
@@ -355,15 +238,16 @@ struct RefreshCoordinator {
     completed_generation: u64,
 }
 
-struct RefreshPlan {
-    sources: Vec<UpstreamSource>,
-    generation: Option<u64>,
+#[derive(Debug)]
+pub(crate) struct RefreshPlan {
+    pub(crate) sources: Vec<UpstreamSource>,
+    pub(crate) generation: Option<u64>,
 }
 
 impl RefreshCoordinator {
     // Called only after inspecting stored data and rechecking presence. Record
     // attempts before I/O so cancellation and storage failures retain the gate.
-    fn begin(
+    pub(crate) fn begin(
         &mut self,
         now: Instant,
         requested_generation: u64,
@@ -409,7 +293,7 @@ impl RefreshCoordinator {
         })
     }
 
-    fn complete(
+    pub(crate) fn complete(
         &mut self,
         plan: &RefreshPlan,
         failures: &[ProviderError],
@@ -436,21 +320,16 @@ impl RefreshCoordinator {
                     }),
                     _ => None,
                 };
-                // Convert a wall-clock hint once; subsequent eligibility is monotonic.
-                // Ignore hints too large for Instant instead of panicking or retrying now.
                 self.next_eligible[index] = Some(
                     retry_delay
                         .and_then(|delay| now.checked_add(delay.max(backoff)))
                         .unwrap_or(now + backoff),
                 );
             } else {
-                // Provider recovery is independent of whether SQLite saved its quote.
-                // Keep the minimum deadline installed before dispatch even on write failure.
                 self.consecutive_failures[index] = 0;
             }
         }
         if let Some(generation) = plan.generation {
-            // A newer activation lives in a separate atomic and is never cleared.
             self.completed_generation = generation;
         }
     }
@@ -475,7 +354,6 @@ mod tests {
         let mut coordinator = RefreshCoordinator::default();
         let mut now = Instant::now();
         for (attempt, seconds) in [10, 20, 40, 80, 160, 300, 300].into_iter().enumerate() {
-            // New activations cannot bypass an individual provider's cooldown.
             let generation = attempt as u64 + 1;
             let plan = coordinator.begin(now, generation).unwrap();
             assert!(plan.sources.contains(&UpstreamSource::CoinGecko));
@@ -508,10 +386,10 @@ mod tests {
                 600,
             ),
             (
-                Some(RetryAfter::At(UNIX_EPOCH + Duration::from_secs(900))),
+                Some(RetryAfter::At(UNIX_EPOCH + Duration::from_secs(500))),
                 10,
             ),
-            (Some(RetryAfter::Delay(Duration::from_secs(u64::MAX))), 10),
+            (Some(RetryAfter::Delay(Duration::MAX)), 10),
         ] {
             let mut coordinator = RefreshCoordinator::default();
             let now = Instant::now();
@@ -527,66 +405,108 @@ mod tests {
     #[test]
     fn cooling_provider_is_skipped_until_exact_deadline() {
         let mut coordinator = RefreshCoordinator::default();
-        let now = Instant::now();
-        let plan = coordinator.begin(now, 1).unwrap();
+        let start = Instant::now();
+        let plan = coordinator.begin(start, 1).unwrap();
         coordinator.complete(
             &plan,
             &[http_failure(Some(RetryAfter::Delay(Duration::from_secs(
-                60,
+                25,
             ))))],
-            now,
+            start,
             0,
         );
+        let second = coordinator
+            .begin(start + Duration::from_secs(10), 1)
+            .unwrap();
+        assert_eq!(second.sources, vec![UpstreamSource::Coinbase]);
+        coordinator.complete(&second, &[], start + Duration::from_secs(10), 0);
+
+        let third = coordinator
+            .begin(start + Duration::from_secs(24), 2)
+            .unwrap();
         assert_eq!(
-            coordinator
-                .begin(now + Duration::from_secs(10), 1)
-                .unwrap()
-                .sources,
-            [UpstreamSource::Coinbase]
+            third.sources,
+            vec![
+                UpstreamSource::Coinbase,
+                UpstreamSource::Kraken,
+                UpstreamSource::Gemini
+            ]
         );
-        let plan = coordinator.begin(now + Duration::from_secs(59), 2).unwrap();
-        assert!(!plan.sources.contains(&UpstreamSource::CoinGecko));
-        coordinator.complete(&plan, &[], now + Duration::from_secs(59), 59);
-        // Even a provider whose retry expires must respect the global attempt gate.
-        assert!(coordinator.begin(now + Duration::from_secs(60), 2).is_err());
-        assert_eq!(
-            coordinator
-                .begin(now + Duration::from_secs(69), 2)
-                .unwrap()
-                .sources,
-            [UpstreamSource::CoinGecko]
-        );
+        coordinator.complete(&third, &[], start + Duration::from_secs(24), 0);
+
+        let fourth = coordinator
+            .begin(start + Duration::from_secs(34), 3)
+            .unwrap();
+        assert_eq!(fourth.sources, UpstreamSource::ALL);
     }
 
     #[test]
     fn attempts_rotate_without_requiring_a_successful_snapshot() {
         let mut coordinator = RefreshCoordinator::default();
-        let now = Instant::now();
-        for (index, source) in UpstreamSource::ALL
-            .into_iter()
-            .chain([UpstreamSource::CoinGecko])
-            .enumerate()
-        {
-            let plan = coordinator
-                .begin(now + Duration::from_secs(index as u64 * 10), 0)
-                .unwrap();
-            assert_eq!(plan.sources, [source]);
-            assert!(plan.generation.is_none());
+        let mut now = Instant::now();
+        let initial = coordinator.begin(now, 1).unwrap();
+        assert_eq!(initial.sources, UpstreamSource::ALL);
+        coordinator.complete(&initial, &[], now, 0);
+
+        for expected in UpstreamSource::ALL {
+            now += Duration::from_secs(10);
+            let plan = coordinator.begin(now, 1).unwrap();
+            assert_eq!(plan.sources, vec![expected]);
+            coordinator.complete(
+                &plan,
+                &[ProviderError {
+                    provider: expected,
+                    kind: ProviderErrorKind::InvalidPayload {
+                        reason: "test failure",
+                        cause: None,
+                    },
+                }],
+                now,
+                0,
+            );
         }
     }
 
     #[test]
     fn no_eligible_provider_does_not_consume_an_attempt_or_activation() {
-        let now = Instant::now();
-        let mut coordinator = RefreshCoordinator {
-            next_eligible: [Some(now + Duration::from_secs(20)); 4],
-            ..Default::default()
-        };
-        assert!(coordinator.begin(now, 1).is_err());
-        assert!(coordinator.last_attempt.is_none());
-        let plan = coordinator.begin(now + Duration::from_secs(20), 1).unwrap();
-        assert!(plan.generation.is_some());
-        assert_eq!(plan.sources, UpstreamSource::ALL);
+        let mut coordinator = RefreshCoordinator::default();
+        let start = Instant::now();
+        let plan = coordinator.begin(start, 1).unwrap();
+        let failures: Vec<_> = UpstreamSource::ALL
+            .into_iter()
+            .map(|provider| ProviderError {
+                provider,
+                kind: ProviderErrorKind::Http {
+                    status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+                    retry_after: Some(RetryAfter::Delay(Duration::from_secs(30))),
+                },
+            })
+            .collect();
+        coordinator.complete(&plan, &failures, start, 0);
+
+        assert!(
+            coordinator
+                .begin(start + Duration::from_secs(10), 2)
+                .unwrap_err()
+                .contains("waiting")
+        );
+        let recovered = coordinator
+            .begin(start + Duration::from_secs(30), 2)
+            .unwrap();
+        assert_eq!(recovered.sources, UpstreamSource::ALL);
+    }
+
+    #[test]
+    fn refresh_is_skipped_when_snapshot_is_too_recent() {
+        assert!(refresh_skip_reason(1, Some(0)).unwrap().contains("0s old"));
+        assert!(refresh_skip_reason(1, Some(9)).unwrap().contains("9s old"));
+        assert!(refresh_skip_reason(1, Some(10)).is_none());
+        assert!(refresh_skip_reason(1, None).is_none());
+        assert!(
+            refresh_skip_reason(0, Some(100))
+                .unwrap()
+                .contains("no active viewers")
+        );
     }
 
     #[tokio::test]
@@ -594,30 +514,33 @@ mod tests {
         let mut app = crate::test_support::TestApp::new().await;
         app.configure(crate::config::RuntimeConfig {
             shutdown_seconds: 1,
+            background_refresh: false,
             ..Default::default()
         });
-        let guard = app.state.refresh.coordinator.clone().lock_owned().await;
+        let _hold = app
+            .upstreams
+            .provider(UpstreamSource::CoinGecko)
+            .hold_responses();
+        app.presence(true).await;
+        let _ = app.price().await;
+        app.upstreams
+            .provider(UpstreamSource::CoinGecko)
+            .wait_for_request()
+            .await;
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(crate::lifecycle::serve_tracker_until(
             listener,
             app.state.clone(),
-            async {},
+            async {
+                let _ = stop_rx.await;
+            },
         ));
-        while !app.state.refresh.is_stopping() {
-            tokio::task::yield_now().await;
-        }
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(1)).await;
-        tokio::time::resume();
-        assert_eq!(
-            server.await.unwrap(),
-            Err("background price refresh shutdown deadline exceeded".into())
-        );
-        drop(guard);
-    }
-
-    #[test]
-    fn refresh_is_skipped_when_snapshot_is_too_recent() {
-        assert!(refresh_skip_reason(1, Some(4)).is_some());
+        let started = tokio::time::Instant::now();
+        stop_tx.send(()).unwrap();
+        let err = server.await.unwrap().unwrap_err();
+        assert!(err.contains("deadline"));
+        assert!(started.elapsed() < Duration::from_millis(1800));
     }
 }

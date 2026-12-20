@@ -9,12 +9,13 @@ mod news;
 mod presence;
 mod pricing;
 mod refresh;
+mod rqlite;
 mod state;
-mod storage;
 mod ui;
 mod util;
 
-use config::{RuntimeConfig, database_path, upstream_client_builder};
+use config::{RuntimeConfig, rqlite_client_builder, upstream_client_builder};
+use rqlite::RqliteStore;
 use state::AppState;
 use std::{
     io::{Read, Write},
@@ -22,7 +23,6 @@ use std::{
     process::ExitCode,
     time::Duration,
 };
-use storage::init_db;
 
 fn parse_probe_arg(arg: Option<&str>, extra: Option<&str>) -> Result<Option<&'static str>, String> {
     if let Some(unexpected) = extra {
@@ -140,26 +140,31 @@ fn main() -> ExitCode {
         let client = upstream_client_builder()
             .build()
             .map_err(|error| format!("HTTP client setup failed: {error}"))?;
-        let db_path = database_path();
-        init_db(db_path.clone())
+        let rqlite_client = rqlite_client_builder()
+            .build()
+            .map_err(|error| format!("rqlite HTTP client setup failed: {error}"))?;
+        let rqlite = RqliteStore::new(rqlite_client, config.rqlite_url.clone());
+        rqlite
+            .init_schema()
             .await
-            .map_err(|error| format!("SQLite initialization failed: {error}"))?;
+            .map_err(|error| format!("rqlite schema initialization failed: {error}"))?;
         let listener = tokio::net::TcpListener::bind(config.bind_address)
             .await
             .map_err(|error| format!("failed to bind {}: {error}", config.bind_address))?;
         tracing::info!(
             address = %config.bind_address,
+            rqlite_url = %config.rqlite_url,
+            instance_id = %config.instance_id,
             max_viewers = config.max_viewers,
             "server listening"
         );
-        let state = AppState::new(client, db_path).with_config(config);
+        let state = AppState::new(client, rqlite).with_config(config);
         state
             .warm_price_cache()
             .await
-            .map_err(|error| format!("SQLite price cache warm-up failed: {error}"))?;
+            .map_err(|error| format!("rqlite price cache warm-up failed: {error}"))?;
         lifecycle::serve_tracker_until(listener, state, lifecycle::shutdown_signal()).await
     });
-    // Bound cleanup of any blocking SQLite jobs after the HTTP drain deadline.
     runtime.shutdown_timeout(Duration::from_secs(5));
     match result {
         Ok(()) => ExitCode::SUCCESS,

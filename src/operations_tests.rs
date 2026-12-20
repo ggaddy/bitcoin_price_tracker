@@ -21,27 +21,22 @@ async fn health_and_ready_are_read_only_and_decouple_liveness_from_storage() {
     assert_eq!(ready_data, json!({"status": "ok"}));
     assert_eq!(app.upstreams.request_counts(), [0; 4]);
     assert_eq!(app.state.presence.generation(), 0);
-    assert!(crate::presence::active_viewer_count(&app.state).await == 0);
-    let moved = app.state.db_path.with_extension("saved");
-    std::fs::rename(&app.state.db_path, &moved).unwrap();
+    assert!(crate::presence::active_viewer_count(&app.state) == 0);
+    app.rqlite.set_available(false);
     // Liveness stays 200 OK so orchestrators do not crash-loop pods on DB errors.
     let (live_status, live_data) = app.request(Method::GET, "/health", None).await;
     assert_eq!(live_status, StatusCode::OK);
     assert_eq!(live_data, json!({"status": "ok"}));
-    // Readiness reports 503 without recreating the missing database.
+    // Readiness reports 503 when rqlite loses quorum or connectivity.
     let (status, data) = app.request(Method::GET, "/ready", None).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(data, json!({"status": "unavailable"}));
-    assert!(
-        !app.state.db_path.exists(),
-        "ready must not create a missing database"
-    );
-    std::fs::rename(&moved, &app.state.db_path).unwrap();
+    app.rqlite.set_available(true);
     let (recovered, _) = app.request(Method::GET, "/ready", None).await;
     assert_eq!(recovered, StatusCode::OK);
 
     // Signalling shutdown immediately marks readiness 503 while liveness remains 200.
-    app.state.refresh.stop();
+    app.state.stop();
     assert_eq!(
         app.request(Method::GET, "/ready", None).await.0,
         StatusCode::SERVICE_UNAVAILABLE
@@ -108,7 +103,7 @@ async fn incomplete_presence_body_cannot_mutate_admission_and_timeout_allows_ret
         Poll::Ready(())
     })
     .await;
-    assert_eq!(crate::presence::active_viewer_count(&app.state).await, 0);
+    assert_eq!(crate::presence::active_viewer_count(&app.state), 0);
     assert_eq!(app.state.presence.generation(), 0);
     assert_eq!(app.upstreams.request_counts(), [0; 4]);
     // The partial body owns the route slot, but health has an independent pool.
@@ -129,9 +124,9 @@ async fn incomplete_presence_body_cannot_mutate_admission_and_timeout_allows_ret
     tokio::time::advance(Duration::from_secs(20)).await;
     assert_eq!(request.await.unwrap().status(), StatusCode::REQUEST_TIMEOUT);
     assert!(chunks.send(Bytes::from_static(b"true}")).await.is_err());
-    assert_eq!(crate::presence::active_viewer_count(&app.state).await, 0);
+    assert_eq!(crate::presence::active_viewer_count(&app.state), 0);
     app.presence_for("retry", true).await;
-    assert_eq!(crate::presence::active_viewer_count(&app.state).await, 1);
+    assert_eq!(crate::presence::active_viewer_count(&app.state), 1);
     assert_eq!(app.state.presence.generation(), 1);
     assert_eq!(app.upstreams.request_counts(), [0; 4]);
 }
@@ -160,9 +155,9 @@ async fn viewer_cap_preserves_existing_heartbeats_removal_and_expiry() {
     app.presence_for("three", true).await;
     app.clock.advance(Duration::from_secs(16));
     app.presence_for("four", true).await;
-    assert_eq!(crate::presence::active_viewer_count(&app.state).await, 1);
+    assert_eq!(crate::presence::active_viewer_count(&app.state), 1);
     app.presence_for("four", true).await;
-    assert_eq!(crate::presence::active_viewer_count(&app.state).await, 1);
+    assert_eq!(crate::presence::active_viewer_count(&app.state), 1);
     assert_eq!(app.state.presence.generation(), 2);
 }
 
@@ -296,7 +291,7 @@ async fn tracker_shutdown_drains_a_background_refresh_after_its_http_response_fi
     provider.wait_for_request().await;
     stop_send.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(1), async {
-        while !app.state.refresh.is_stopping() {
+        while !app.state.is_stopping() {
             tokio::task::yield_now().await;
         }
     })
@@ -308,9 +303,7 @@ async fn tracker_shutdown_drains_a_background_refresh_after_its_http_response_fi
     );
     release.add_permits(1);
     assert_eq!(server.await.unwrap(), Ok(()));
-    let stored = crate::storage::load_price_state(app.state.db_path.clone())
-        .await
-        .unwrap();
+    let stored = app.state.rqlite.load_price_state().await.unwrap();
     assert_eq!(stored.snapshot.unwrap().sources.len(), 4);
     assert_eq!(app.upstreams.request_counts(), [1; 4]);
     app.clock.advance(Duration::from_secs(10));
@@ -462,7 +455,7 @@ async fn oversized_presence_body_is_rejected_without_registering_a_viewer() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    assert!(crate::presence::active_viewer_count(&app.state).await == 0);
+    assert!(crate::presence::active_viewer_count(&app.state) == 0);
     assert_eq!(app.upstreams.request_counts(), [0; 4]);
 }
 
@@ -757,7 +750,7 @@ async fn synchronous_local_http_probe_verifies_health_and_ready_statuses() {
     assert!(check(address, "/health").await.unwrap().is_ok());
     assert!(check(address, "/ready").await.unwrap().is_ok());
 
-    state.refresh.stop();
+    state.stop();
     assert!(check(address, "/health").await.unwrap().is_ok());
     assert!(check(address, "/ready").await.unwrap().is_err());
 

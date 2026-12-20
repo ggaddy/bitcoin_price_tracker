@@ -23,13 +23,13 @@ fails a guard leaves the machine unchanged.
 | Resource / fact | Owner / synchronization | Lifetime / clock |
 | --- | --- | --- |
 | TCP connection | Connection-pool semaphore permit in its `JoinSet` task | Accept through completion, header/lifetime timeout or forced drain |
-| HTTP admission | Route-group semaphore permit, shared through `REQUEST_LEASE` with blocking storage jobs | Handler and any outstanding storage work, including after caller cancellation |
-| Viewer membership | `Presence.viewers` mutex | Last heartbeat through age **15s inclusive**, monotonic time |
+| HTTP admission | Route-group semaphore permit | Handler execution under a 20s route deadline |
+| Viewer membership | `Presence.viewers` `std::sync::Mutex` + periodic `pod_presence` Raft sync | Last heartbeat through age **15s inclusive**, monotonic local time + 10s Raft pod lease |
 | Activation epoch | `Presence.generation` atomic, incremented under viewer mutex | Process-local; empty-to-active admission only |
-| Price refresh | Owned coordinator mutex guard | Reservation before database read through provider work, commit and report publication |
-| Provider retries | Coordinator fields under that same guard | Monotonic attempt/eligibility deadlines; HTTP dates converted once at completion |
-| Quotes and provider health | SQLite immediate write / deferred read transactions | Durable; observation, attempt-start and persistence Unix times have separate meanings |
-| News cache | Short-held `FeedCache` mutex and `refreshing` reservation | Process-local; monotonic completion time and a 12s task deadline |
+| Published state & price/news refresh | Single-writer `StateActor` (`mpsc` commands + `tokio::sync::watch` `Arc<PublishedState>`) + Raft `refresh_leases` | Lock-free `watch` reads; single-flight local + Raft-leased refresh across replicas |
+| Provider retries | `RefreshCoordinator` owned exclusively by `StateActor` | Monotonic attempt/eligibility deadlines; HTTP dates converted once at completion |
+| Quotes and provider health | `rqlite` `/db/request?transaction` write batches and `level=weak` (with `level=none` quorum-loss fallback) read batches | Durable across Raft cluster; observation, attempt-start and persistence Unix times have separate meanings |
+| News cache | `PublishedNews` inside `StateActor` (`watch` read path + `rqlite` `news_cache` persistence) | Monotonic completion time, 5m interval, and a 12s task deadline |
 | Price browser workers | `busy`, controller, timer, visibility generation | One unsettled request per kind; 3s presence / 8s price deadlines |
 | Browser report publication | Request sequence shared by startup presence and price GET | Earlier-issued responses cannot replace a later-issued accepted report |
 | Browser response transport | Each request's controller, through body consumption or terminal cancellation | Headers alone do not end body transfer; all terminal paths abort remaining transport |
@@ -37,31 +37,32 @@ fails a guard leaves the machine unchanged.
 | Browser quote age | Report's request-start anchor in `performance.now()` | Conservatively includes transit and body-consumption time; receipt time separately anchors connection messages |
 | Browser news retry / scroll dwell | `performance.now()` and bounded timers | Retry time survives hidden periods; bottom dwell resets whenever motion is interrupted |
 
-Only one application instance may own a database. These locks, rate budgets,
-viewer IDs and cooldowns are not coordination between processes. Restart resets
-process-local state and preserves committed SQLite state. There is no durable
-retry queue and no autonomous price scheduler: admitted readers trigger work.
+Multiple stateless replicas may share one `rqlite` Raft cluster (`RQLITE_URL`).
+Rate budgets, local viewer maps, and provider backoff remain per-pod, while
+`refresh_leases` prevents duplicate upstream polling and `pod_presence` shares
+aggregated active-viewer counts across pods. Restart resets process-local state
+and warms the `StateActor` `watch` snapshot from committed `rqlite` state.
 
 ## 1. Process startup and shutdown
 
 Implementation: [`main.rs`](../src/main.rs), [`config.rs`](../src/config.rs),
-[`lifecycle.rs`](../src/lifecycle.rs), [`refresh.rs`](../src/refresh.rs).
+[`lifecycle.rs`](../src/lifecycle.rs), [`state.rs`](../src/state.rs).
 
 States: `Configuring`, `Probing`, `Initializing`, `Serving`, `Stopping`,
 `Draining`, `Exited(success|failure)`.
 
 | From | Event / guard | To / effects |
 | --- | --- | --- |
-| Configuring | Invalid address, zero/out-of-range limit, invalid numeric setting | Exited(failure), before bind or migration |
+| Configuring | Invalid address/URL, zero/out-of-range limit, invalid numeric setting | Exited(failure), before bind or schema init |
 | Configuring | Valid config and `--healthcheck` or `--readycheck` | Probing; synchronous pre-Tokio loopback TCP HTTP request to `/health` or `/ready` |
 | Probing | Success status / request or status failure | Exited(success) / Exited(failure) |
-| Configuring | Normal invocation | Initializing: client setup, SQLite initialization, then bind |
-| Initializing | Client, migration or bind error | Exited(failure); a failed migration rolls back |
-| Initializing | Listener bound | Serving; create fresh process-local state |
-| Serving | SIGINT/SIGTERM or injected shutdown future | Stopping: set price stop flag, capture one shutdown deadline, stop accepting sockets |
-| Stopping | Notify existing connection tasks | Draining: graceful HTTP shutdown, then acquire price ownership before the same deadline |
+| Configuring | Normal invocation | Initializing: client setup, `rqlite` schema initialization + cache warm-up, then bind |
+| Initializing | Client, `rqlite` schema or bind error | Exited(failure); failed schema batch rolls back atomically |
+| Initializing | Listener bound | Serving; `StateActor` + background refresh/sync loops active |
+| Serving | SIGINT/SIGTERM or injected shutdown future | Stopping: set stop flag, capture one shutdown deadline, stop accepting sockets |
+| Stopping | Notify existing connection tasks | Draining: graceful HTTP shutdown, then await `StateActor` `drain_until` before the same deadline |
 | Draining | HTTP and background price work finish | Exited(success) |
-| Draining | HTTP or price deadline expires | Exited(failure); abort HTTP tasks; runtime cleanup has a separate final 5s bound |
+| Draining | HTTP or price deadline expires | Exited(failure); abort HTTP tasks |
 
 Invariants: a spawned price job that observes stopping returns before provider
 I/O; already-dispatched work may finish its commit. `drain_until` waits
@@ -283,13 +284,14 @@ declared/chunked-body boundary, stalled headers/body/TLS, truncated transport,
 and per-provider observation-time tests in `pricing.rs`; partial/all-failure
 route tests verify retained observations and independent health.
 
-## 8. SQLite schema, merge and commit
+## 8. `rqlite` schema, merge and commit
 
-Implementation: [`storage.rs`](../src/storage.rs).
+Implementation: [`rqlite.rs`](../src/rqlite.rs).
 
-Schema states: `Unversioned(0)`, `Migrating`, `Ready(1)`, `Unsupported`.
+Schema states: `Uninitialized`, `Ready(1)`, `Unsupported`.
 Data states: `Empty`, `HealthOnly`, `Snapshot(quotes, metadata)`, each with latest
-provider health. A write has `Reserved`, `Merged`, `Committed` or `RolledBack`.
+provider health. A write runs as a single `POST /db/request?transaction&associative`
+batch (`Committed` or `RolledBack`).
 
 | From | Event / guard | To / effects |
 | --- | --- | --- |
@@ -658,39 +660,17 @@ Evidence: `inactive presence stays single flight with … beacon and recovers
 after timeout` covers false, missing and throwing beacon capabilities, 17 stop
 events under a held response, timeout release and delivery on a later stop.
 
-## 20. SQLite job and connection lifetime
+## 20. `rqlite` HTTP batch and `StateActor` synchronization
 
-Implementation: `storage::{run_blocking, open_connection, init_db_sync,
-load_price_state_sync_with_hook, store_refresh_sync}`.
+Implementation: [`rqlite.rs`](../src/rqlite.rs), [`state.rs`](../src/state.rs).
 
-States: `Queued`, `OpeningReadOnly` or `OpeningWrite`, `Transaction`,
-`WaitingForLock`, `Finished`, `Failed`, `Closed`. Caller cancellation is an
-independent flag; it does not cancel a queued/running blocking closure.
-
-| From | Event / guard | To / effects |
-| --- | --- | --- |
-| Async call | Spawn blocking closure | Queued; capture request-lease clone when present; background writes retain refresh ownership instead |
-| Queued | Blocking worker available | OpeningReadOnly for price/health reads; OpeningWrite for initialization/refresh |
-| OpeningReadOnly | File absent/unreadable or schema/query failure | Failed; never create or migrate a database in a read path |
-| OpeningWrite | Open/create succeeds | Enable foreign keys, then enter initialization/write transaction from 8 |
-| Connection / transaction | SQLite lock conflict | WaitingForLock under SQLite's busy handling; no await or blocking work on an async worker |
-| WaitingForLock | Lock becomes available / busy failure | Resume transaction / Failed; caller does not add a hidden automatic retry loop |
-| Transaction | Commit succeeds / any error | Finished / Failed with rollback boundary from 8 |
-| Any queued/running job | Caller dropped or timed out | Closure and its lease remain alive; run to completion or unwind |
-| Finished / Failed | Scoped statements, transaction and connection drop | Closed; release final lease/owner; async result may have no remaining caller |
-
-Invariants: the database path and diagnostic SQLite errors never become public
-responses. Schema rollback is not filesystem rollback: opening a writable path
-can create a file, and initialization failure may leave a version-0 file for a
-later startup attempt. Runtime reads never repair/migrate a missing or corrupt
-database implicitly. Restart resets process ownership, not committed state.
-Only one application instance may own the database; these are not distributed
-locks. A failed refresh retains its recorded attempt gate/cooldowns.
-
-Evidence: health read-only/missing-file checks, held blocking-job cancellation
-and timeout cases, transactional read/write interleavings, failed migration,
-atomic rollback and restart tests. No additional connection-lifetime defect was
-confirmed in this review; F1's shared leases still protect queued/running work.
+All `rqlite` reads and writes are non-blocking async HTTP batches via `reqwest`
+(1s connect / 3s request timeout; zero `spawn_blocking` threads or local file
+locks). `StateActor` owns `RefreshCoordinator` and `PublishedState` mutations,
+publishing immutable `Arc<PublishedState>` snapshots over `tokio::sync::watch`
+so cached `/`, `/api/price`, and `/api/news` readers never contend on async
+locks or contact `rqlite` on the hot path. Diagnostic `rqlite` URLs and
+transport errors never appear in public responses.
 
 ## 21. Price response acceptance and retention
 

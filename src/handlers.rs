@@ -12,7 +12,6 @@ use crate::{
     presence::{PresenceError, PresencePayload, PresenceResponse},
     refresh::{cached_prices, read_cached_price_snapshot},
     state::AppState,
-    storage::load_price_state,
     ui::{preload_link_header, render_index_html},
 };
 
@@ -37,8 +36,8 @@ pub(crate) fn router(state: AppState) -> Router {
 }
 
 async fn index(State(state): State<AppState>) -> impl IntoResponse {
-    let price = read_cached_price_snapshot(&state).await;
-    let news = cached_news_snapshot(&state).await;
+    let price = read_cached_price_snapshot(&state);
+    let news = cached_news_snapshot(&state);
     let html = render_index_html(price.as_ref(), news.as_ref());
     let mut headers = HeaderMap::new();
     headers.insert(header::LINK, preload_link_header());
@@ -81,16 +80,16 @@ async fn health() -> impl IntoResponse {
 }
 
 async fn ready(State(state): State<AppState>) -> impl IntoResponse {
-    if state.refresh.is_stopping() {
+    if state.is_stopping() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({"status": "unavailable"})),
         );
     }
-    match load_price_state(state.db_path.clone()).await {
-        Ok(_) => (StatusCode::OK, Json(serde_json::json!({"status": "ok"}))),
+    match state.rqlite.check_ready().await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"status": "ok"}))),
         Err(error) => {
-            warn!(error = %error, "readiness database read failed");
+            warn!(error = %error, "readiness rqlite probe failed");
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({"status": "unavailable"})),
