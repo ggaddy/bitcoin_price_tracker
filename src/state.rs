@@ -19,10 +19,10 @@ use crate::{
     presence::{Presence, active_viewer_count},
     pricing::refresh_snapshot,
     refresh::{
-        PriceInspectOutcome, RefreshCoordinator, RefreshPlan, refresh_skip_reason,
-        snapshot_age_seconds,
+        PriceInspectOutcome, RefreshCoordinator, RefreshPlan, provider_refresh_timestamps,
+        refresh_skip_reason, snapshot_age_seconds,
     },
-    rqlite::{RqliteStore, StoredPriceState},
+    rqlite::{LeaseAttempt, RqliteStore, StoredPriceState},
     util::{Clock, SystemClock},
 };
 
@@ -47,6 +47,17 @@ pub(crate) struct PublishedState {
     pub(crate) other_pods_viewers: usize,
 }
 
+pub(crate) enum PriceRefreshResult {
+    LeasedOut {
+        lease_until_unix: i64,
+        remote_state: Result<StoredPriceState, String>,
+    },
+    Completed {
+        outcome: crate::pricing::RefreshOutcome,
+        committed: Option<StoredPriceState>,
+    },
+}
+
 pub(crate) enum ActorCommand {
     WarmStartup {
         reply: oneshot::Sender<Result<(), String>>,
@@ -62,9 +73,8 @@ pub(crate) enum ActorCommand {
     },
     EarlyPriceCommit(StoredPriceState),
     FinishPriceRefresh {
-        plan: RefreshPlan,
-        leased_out: Option<Result<StoredPriceState, String>>,
-        outcome: Option<(crate::pricing::RefreshOutcome, Option<StoredPriceState>)>,
+        plan: Box<RefreshPlan>,
+        result: Box<PriceRefreshResult>,
     },
     AbortPriceRefresh,
     InspectNews {
@@ -457,17 +467,34 @@ async fn run_state_actor(
                 model.price_state = Some(Arc::new(committed));
                 model.publish(&watch_tx);
             }
-            ActorCommand::FinishPriceRefresh {
-                plan,
-                leased_out,
-                outcome,
-            } => {
-                if let Some(remote_result) = leased_out {
-                    if let Ok(remote_state) = remote_result {
-                        model.price_state = Some(Arc::new(remote_state));
+            ActorCommand::FinishPriceRefresh { plan, result } => match *result {
+                PriceRefreshResult::LeasedOut {
+                    lease_until_unix,
+                    remote_state,
+                } => {
+                    model.coordinator.release_leased_out(
+                        &plan,
+                        state.clock.now_monotonic(),
+                        state.clock.now_unix(),
+                        lease_until_unix,
+                    );
+                    if let Ok(remote_state) = remote_state {
+                        let newer_or_initial = match (&model.price_state, &remote_state.snapshot) {
+                            (None, _) => true,
+                            (Some(current), Some(remote_snap)) => {
+                                current.snapshot.as_ref().is_none_or(|cur| {
+                                    remote_snap.fetched_at_unix >= cur.fetched_at_unix
+                                })
+                            }
+                            _ => false,
+                        };
+                        if newer_or_initial {
+                            model.price_state = Some(Arc::new(remote_state));
+                        }
                     }
                     model.finish_busy(&watch_tx);
-                } else if let Some((outcome, committed)) = outcome {
+                }
+                PriceRefreshResult::Completed { outcome, committed } => {
                     model.coordinator.complete(
                         &plan,
                         &outcome.failures,
@@ -495,10 +522,8 @@ async fn run_state_actor(
                     model.last_refresh_succeeded = succeeded;
                     model.last_refresh_errors = errors;
                     model.finish_busy(&watch_tx);
-                } else {
-                    model.finish_busy(&watch_tx);
                 }
-            }
+            },
             ActorCommand::AbortPriceRefresh => {
                 model.finish_busy(&watch_tx);
             }
@@ -520,7 +545,7 @@ async fn run_state_actor(
                     tokio::spawn(async move {
                         let timed = tokio::time::timeout_at(deadline, async {
                             let now_unix = clock.now_unix();
-                            if let Ok(None) = rqlite
+                            if let Ok(LeaseAttempt::HeldByOther { .. }) = rqlite
                                 .try_acquire_lease("news", &instance_id, now_unix, 30)
                                 .await
                             {
@@ -757,10 +782,13 @@ fn admit_price_refresh(
     } else {
         state.presence.generation()
     };
-    match model
-        .coordinator
-        .begin(state.clock.now_monotonic(), generation)
-    {
+    let stored_attempts = provider_refresh_timestamps(model.price_state.as_deref(), now_unix);
+    match model.coordinator.begin(
+        state.clock.now_monotonic(),
+        now_unix,
+        generation,
+        stored_attempts,
+    ) {
         Ok(plan) => {
             model.price_busy = true;
             let cold_start = plan.sources.len() > 1
@@ -787,7 +815,7 @@ fn admit_price_refresh(
                         REFRESH_INTERVAL_SECONDS,
                     )
                     .await;
-                if let Ok(None) = lease {
+                if let Ok(LeaseAttempt::HeldByOther { lease_until_unix }) = lease {
                     // Another active replica owns the current refresh window in Raft.
                     let loaded = task_state
                         .rqlite
@@ -796,9 +824,11 @@ fn admit_price_refresh(
                         .map(|(s, _)| s);
                     let _ = actor_tx
                         .send(ActorCommand::FinishPriceRefresh {
-                            plan,
-                            leased_out: Some(loaded),
-                            outcome: None,
+                            plan: Box::new(plan),
+                            result: Box::new(PriceRefreshResult::LeasedOut {
+                                lease_until_unix,
+                                remote_state: loaded,
+                            }),
                         })
                         .await;
                     return;
@@ -807,9 +837,8 @@ fn admit_price_refresh(
                     refresh_snapshot(&task_state, &plan.sources, cold_start).await;
                 let _ = actor_tx
                     .send(ActorCommand::FinishPriceRefresh {
-                        plan,
-                        leased_out: None,
-                        outcome: Some((outcome, committed)),
+                        plan: Box::new(plan),
+                        result: Box::new(PriceRefreshResult::Completed { outcome, committed }),
                     })
                     .await;
             });

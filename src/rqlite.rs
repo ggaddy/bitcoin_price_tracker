@@ -57,6 +57,12 @@ pub(crate) enum ReadLevel {
     None,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeaseAttempt {
+    Acquired,
+    HeldByOther { lease_until_unix: i64 },
+}
+
 #[derive(Clone)]
 pub(crate) struct RqliteStore {
     client: Client,
@@ -116,6 +122,7 @@ struct NewsRow {
 #[derive(Deserialize)]
 struct LeaseRow {
     holder_id: String,
+    lease_until_unix: i64,
     fencing_token: i64,
 }
 
@@ -228,7 +235,7 @@ pub(crate) const SQL_UPSERT_LEASE: &str =
     WHERE refresh_leases.lease_until_unix <= ?4
        OR refresh_leases.holder_id = excluded.holder_id";
 pub(crate) const SQL_SELECT_LEASE: &str =
-    "SELECT holder_id, fencing_token FROM refresh_leases WHERE resource = ?1";
+    "SELECT holder_id, lease_until_unix, fencing_token FROM refresh_leases WHERE resource = ?1";
 pub(crate) const SQL_PRUNE_POD_PRESENCE: &str =
     "DELETE FROM pod_presence WHERE lease_until_unix <= ?1";
 pub(crate) const SQL_UPSERT_POD_PRESENCE: &str =
@@ -515,7 +522,7 @@ impl RqliteStore {
         holder_id: &str,
         now_unix: i64,
         ttl_seconds: i64,
-    ) -> Result<Option<i64>, String> {
+    ) -> Result<LeaseAttempt, String> {
         let lease_until = now_unix.saturating_add(ttl_seconds);
         let results = self
             .request_batch(
@@ -537,9 +544,18 @@ impl RqliteStore {
             .next()
             .ok_or_else(|| "missing refresh_leases row after upsert".to_string())?;
         if row.holder_id == holder_id {
-            Ok(Some(row.fencing_token))
+            tracing::debug!(
+                resource,
+                holder_id,
+                fencing_token = row.fencing_token,
+                lease_until_unix = row.lease_until_unix,
+                "acquired refresh lease"
+            );
+            Ok(LeaseAttempt::Acquired)
         } else {
-            Ok(None)
+            Ok(LeaseAttempt::HeldByOther {
+                lease_until_unix: row.lease_until_unix,
+            })
         }
     }
 

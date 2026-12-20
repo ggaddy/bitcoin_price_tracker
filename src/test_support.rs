@@ -583,8 +583,12 @@ fn execute_mock_sql(
             .refresh_leases
             .get(resource)
             .into_iter()
-            .map(|(holder_id, _, fencing_token)| {
-                json!({"holder_id": holder_id, "fencing_token": fencing_token})
+            .map(|(holder_id, lease_until_unix, fencing_token)| {
+                json!({
+                    "holder_id": holder_id,
+                    "lease_until_unix": lease_until_unix,
+                    "fencing_token": fencing_token
+                })
             })
             .collect();
         return Ok(Some(rows));
