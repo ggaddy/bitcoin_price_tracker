@@ -59,38 +59,48 @@ verification and advisory review; the verifier needs host Python 3 and `readelf`
 
 ## Architecture
 
-The application is one Rust/Axum process with SQLite persistence and embedded
-HTML/CSS/JavaScript. There is no frontend build step. One application instance
-owns each database; presence, rate limits, refresh ownership, and backoff are
-process-local. Kubernetes manifests and rollout evidence live in the separate
+The application is a Rust/Axum process backed by an `rqlite` Raft cluster
+(`RQLITE_URL`) with embedded HTML/CSS/JavaScript and a static musl
+`FROM scratch` container image. There is no frontend build step. Each replica
+runs a single-writer `StateActor` publishing immutable snapshots over
+`tokio::sync::watch` for lock-free cached reads while coordinating upstream
+refresh ownership (`refresh_leases`) and cluster-wide viewer presence
+(`pod_presence`) across pods via `rqlite`. Rate limits and per-provider backoff
+remain per-pod. Kubernetes manifests and rollout evidence live in the separate
 `ggaddy/kube-lan-rke2` repository.
 
 | Area | Source |
 | --- | --- |
-| Startup, configuration, shared state | `src/main.rs`, `src/config.rs`, `src/state.rs` |
+| Startup, configuration, `StateActor` + `watch` snapshots | `src/main.rs`, `src/config.rs`, `src/state.rs` |
 | Routes and viewer admission | `src/handlers.rs`, `src/presence.rs` |
 | Provider adapters, cached prices and refresh coordination/backoff | `src/pricing.rs`, `src/refresh.rs` |
-| SQLite migration/transactions, models, freshness/aggregates | `src/storage.rs`, `src/models.rs`, `src/freshness.rs` |
+| `rqlite` Raft transactions/leases, models, freshness/aggregates | `src/rqlite.rs`, `src/models.rs`, `src/freshness.rs` |
 | Connection/request limits and shutdown | `src/lifecycle.rs`, `src/limits.rs` |
 | Embedded dashboard and security/cache headers | `src/ui.rs`, `src/ui.html`, `src/dashboard.js`, `src/dashboard.css` |
-| Independent in-memory RSS cache | `src/news.rs` |
-| Local provider/clock fixtures and regressions | `src/test_support.rs`, `src/api_tests.rs`, `src/operations_tests.rs`, `tests/browser/dashboard.test.mjs` |
+| Server-parsed RSS cache persisted to `rqlite` | `src/news.rs` |
+| Local provider/`MockRqlite`/clock fixtures and regressions | `src/test_support.rs`, `src/api_tests.rs`, `src/operations_tests.rs`, `tests/browser/dashboard.test.mjs` |
 
 ## Conventions
 
 - Preserve [the price/source contract](docs/source-contract.md). Quote observation
   times, snapshot persistence time, and provider health have different meanings.
-- Serve cached prices without waiting for provider I/O. Preserve single refresh
-  ownership, ten-second gates, per-provider backoff, and presence admission.
-- Keep blocking SQLite work off async workers and commit quote/health changes
-  atomically. Migrations must roll back on failure; do not infer legacy quote ages.
-- Use local provider fixtures, injected clocks, and temporary databases for tests;
-  ordinary tests must not depend on public provider availability.
+- Serve cached prices and news from the `tokio::sync::watch` state without
+  waiting for `rqlite` or upstream provider I/O. Preserve single refresh
+  ownership (local `StateActor` + Raft `refresh_leases`), ten-second gates,
+  per-provider backoff, and presence admission.
+- Commit quote/health changes atomically in single-request `rqlite`
+  `/db/request?transaction` batches with monotonic `last_success_at_unix`
+  upserts; do not infer unknown quote ages. Fall back from `level=weak` to
+  `level=none` stale reads only on Raft quorum loss while failing `/ready`.
+- Use local provider fixtures, `MockRqlite`, and injected clocks for tests;
+  ordinary tests must not depend on external `rqlite` processes or public
+  provider availability.
 - Render variable browser content as text, preserve bounded requests/visibility
   ownership, and maintain the CSP. Keep raw viewer IDs out of logs and internal
-  database paths or transport diagnostics out of public responses.
-- Follow [SECURITY.md](SECURITY.md) for native-library exposure and advisory
-  exceptions. Do not suppress findings or extend review deadlines to pass CI.
+  `rqlite` URLs or transport diagnostics out of public responses.
+- Follow [SECURITY.md](SECURITY.md) for static `FROM scratch` binary invariants
+  and advisory exceptions. Do not suppress findings or extend review deadlines
+  to pass CI.
 - Keep current work in Beads. [docs/archive/audit-history.md](docs/archive/audit-history.md),
   [docs/archive/security-audit-2026-09.md](docs/archive/security-audit-2026-09.md),
   [docs/archive/project-plan.md](docs/archive/project-plan.md), and

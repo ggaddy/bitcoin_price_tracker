@@ -11,17 +11,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-
-tokio::task_local! {
-    static REQUEST_LEASE: Arc<OwnedSemaphorePermit>;
-}
-
-// Blocking storage work can outlive its caller. Share the admitted request's
-// lease so cancellation cannot free capacity while that work is still queued.
-pub(crate) fn request_lease() -> Option<Arc<OwnedSemaphorePermit>> {
-    REQUEST_LEASE.try_with(Arc::clone).ok()
-}
+use tokio::sync::Semaphore;
 
 struct Bucket {
     tokens: f64,
@@ -106,7 +96,7 @@ pub(crate) async fn limit_requests(
         )
             .into_response();
     }
-    let Ok(permit) = gate.slots.clone().try_acquire_owned() else {
+    let Ok(_permit) = gate.slots.clone().try_acquire_owned() else {
         tracing::debug!("request concurrency limit reached");
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -115,13 +105,7 @@ pub(crate) async fn limit_requests(
         )
             .into_response();
     };
-    match REQUEST_LEASE
-        .scope(
-            Arc::new(permit),
-            tokio::time::timeout(Duration::from_secs(20), next.run(request)),
-        )
-        .await
-    {
+    match tokio::time::timeout(Duration::from_secs(20), next.run(request)).await {
         Ok(response) => response,
         Err(_) => (
             StatusCode::REQUEST_TIMEOUT,

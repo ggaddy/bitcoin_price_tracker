@@ -1,38 +1,25 @@
-use std::{
-    collections::HashSet,
-    future::Future,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::HashSet, future::Future, sync::Arc, time::Duration};
 
 use axum::{
     Json,
     extract::State,
     http::{HeaderMap, HeaderValue, StatusCode},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::state::AppState;
 
-const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+pub(crate) const NEWS_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const MAX_FEED_BYTES: usize = 2 * 1024 * 1024;
-const REFRESH_TIMEOUT: Duration = Duration::from_secs(12);
+pub(crate) const NEWS_REFRESH_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_HEADLINES: usize = 30;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(crate) struct NewsItem {
     pub(crate) title: String,
     pub(crate) link: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) pub_date: Option<String>,
-}
-
-#[derive(Default)]
-pub(crate) struct FeedCache {
-    checked_at: Option<Instant>,
-    items: Option<Arc<Vec<NewsItem>>>,
-    stale: bool,
-    refreshing: bool,
 }
 
 fn serialize_arc_items<S>(
@@ -259,7 +246,7 @@ pub(crate) fn parse_rss_items(xml: &str) -> Result<Vec<NewsItem>, String> {
 async fn fetch_feed(client: &reqwest::Client, endpoint: &str) -> Result<Vec<NewsItem>, String> {
     let mut response = client
         .get(endpoint)
-        .timeout(REFRESH_TIMEOUT)
+        .timeout(NEWS_REFRESH_TIMEOUT)
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
@@ -297,11 +284,12 @@ pub(crate) async fn trigger_news_refresh(state: &AppState) {
     .await;
 }
 
-pub(crate) async fn cached_news_snapshot(state: &AppState) -> Option<FeedResponse> {
-    let cache = state.news.lock().await;
+pub(crate) fn cached_news_snapshot(state: &AppState) -> Option<FeedResponse> {
+    let published = state.published_state();
+    let cache = &published.news;
     let items = cache.items.clone()?;
     let expired = cache.checked_at.is_none_or(|at| {
-        state.clock.now_monotonic().saturating_duration_since(at) >= REFRESH_INTERVAL
+        state.clock.now_monotonic().saturating_duration_since(at) >= NEWS_REFRESH_INTERVAL
     });
     Some(FeedResponse {
         items: Some(items),
@@ -314,36 +302,21 @@ async fn news_response(
     state: &AppState,
     fetch: impl Future<Output = Result<Vec<NewsItem>, String>> + Send + 'static,
 ) -> (StatusCode, HeaderMap, Json<FeedResponse>) {
-    // Reserve one refresh under the lock, but never hold it across upstream I/O.
-    // Readers return immediately, including during a cold start or slow refresh.
-    let mut cache = state.news.lock().await;
-    let expired = cache.checked_at.is_none_or(|at| {
-        state.clock.now_monotonic().saturating_duration_since(at) >= REFRESH_INTERVAL
+    // Fast lock-free read path via tokio::sync::watch; only contact StateActor
+    // when the feed is expired and not already refreshing.
+    let fast = state.published_state();
+    let fast_expired = fast.news.checked_at.is_none_or(|at| {
+        state.clock.now_monotonic().saturating_duration_since(at) >= NEWS_REFRESH_INTERVAL
     });
-    if expired && !cache.refreshing {
-        cache.refreshing = true;
-        let shared = state.news.clone();
-        let clock = state.clock.clone();
-        tokio::spawn(async move {
-            let result = tokio::time::timeout(REFRESH_TIMEOUT, fetch)
-                .await
-                .unwrap_or_else(|_| Err("RSS refresh deadline exceeded".into()));
-            let mut cache = shared.lock().await;
-            match result {
-                Ok(items) => {
-                    cache.items = Some(Arc::new(items));
-                    cache.stale = false;
-                }
-                Err(error) => {
-                    tracing::warn!("Bitcoin RSS refresh failed: {error}");
-                    cache.stale = true;
-                }
-            }
-            // Throttle failures as well as successes, measured from completion.
-            cache.checked_at = Some(clock.now_monotonic());
-            cache.refreshing = false;
-        });
-    }
+    let published = if fast_expired && !fast.news.refreshing && !state.is_stopping() {
+        state.inspect_news(Box::pin(fetch)).await
+    } else {
+        fast
+    };
+    let cache = &published.news;
+    let expired = cache.checked_at.is_none_or(|at| {
+        state.clock.now_monotonic().saturating_duration_since(at) >= NEWS_REFRESH_INTERVAL
+    });
     let mut headers = HeaderMap::new();
     let stale = cache.stale || expired;
     if cache.refreshing {
@@ -434,20 +407,25 @@ mod tests {
 
     #[tokio::test]
     async fn cached_feed_and_failures_are_served_without_refetching() {
+        use crate::state::PublishedNews;
+        use std::time::Instant;
+
         let cached = Arc::new(sample_items("Cached headline"));
         for (items, stale, expected_status) in [
             (Some(cached.clone()), false, StatusCode::OK),
             (Some(cached.clone()), true, StatusCode::OK),
             (None, true, StatusCode::SERVICE_UNAVAILABLE),
         ] {
-            let state = AppState::new(reqwest::Client::new(), std::path::PathBuf::new());
-            *state.news.lock().await = FeedCache {
-                checked_at: Some(Instant::now()),
-                items: items.clone(),
-                stale,
-                refreshing: false,
-            };
-            let (status, headers, Json(body)) = bitcoin_news(State(state)).await;
+            let app = crate::test_support::TestApp::new().await;
+            app.state
+                .set_news_cache(PublishedNews {
+                    checked_at: Some(Instant::now()),
+                    items: items.clone(),
+                    stale,
+                    refreshing: false,
+                })
+                .await;
+            let (status, headers, Json(body)) = bitcoin_news(State(app.state)).await;
             assert_eq!(status, expected_status);
             assert_eq!(body.items, items);
             assert_eq!(body.stale, stale);
@@ -458,7 +436,7 @@ mod tests {
 
     async fn settled(state: &AppState) {
         tokio::time::timeout(Duration::from_secs(1), async {
-            while state.news.lock().await.refreshing {
+            while state.published_state().news.refreshing {
                 tokio::task::yield_now().await;
             }
         })
@@ -468,16 +446,24 @@ mod tests {
 
     #[tokio::test]
     async fn cold_start_and_expired_readers_return_while_one_refresh_is_held() {
+        use crate::state::PublishedNews;
         use tokio::sync::oneshot;
         let old = Arc::new(sample_items("Old headline"));
         let updated = sample_items("New headline");
         for previous in [None, Some(old.clone())] {
-            let state = AppState::new(reqwest::Client::new(), std::path::PathBuf::new());
-            state.news.lock().await.items = previous.clone();
+            let app = crate::test_support::TestApp::new().await;
+            app.state
+                .set_news_cache(PublishedNews {
+                    checked_at: None,
+                    items: previous.clone(),
+                    stale: false,
+                    refreshing: false,
+                })
+                .await;
             let (entered, started) = oneshot::channel();
             let (release, held) = oneshot::channel();
             let next = updated.clone();
-            let (status, headers, Json(body)) = news_response(&state, async move {
+            let (status, headers, Json(body)) = news_response(&app.state, async move {
                 entered.send(()).unwrap();
                 held.await.unwrap();
                 Ok(next)
@@ -502,7 +488,7 @@ mod tests {
             for _ in 0..64 {
                 let (_, _, Json(body)) = tokio::time::timeout(
                     Duration::from_millis(100),
-                    news_response(&state, std::future::pending()),
+                    news_response(&app.state, std::future::pending()),
                 )
                 .await
                 .unwrap();
@@ -510,8 +496,8 @@ mod tests {
                 assert!(body.refreshing);
             }
             release.send(()).unwrap();
-            settled(&state).await;
-            let (_, headers, Json(body)) = news_response(&state, std::future::pending()).await;
+            settled(&app.state).await;
+            let (_, headers, Json(body)) = news_response(&app.state, std::future::pending()).await;
             assert_eq!(body.items.as_deref(), Some(&updated));
             assert!(!body.stale && !body.refreshing);
             assert!(headers.get("cloudflare-cdn-cache-control").is_none());
@@ -520,14 +506,22 @@ mod tests {
 
     #[tokio::test]
     async fn failure_preserves_cached_feed_and_retries_only_after_backoff() {
+        use crate::state::PublishedNews;
         let app = crate::test_support::TestApp::new().await;
         let old = Arc::new(sample_items("Old headline"));
         let recovered = sample_items("Recovered headline");
-        app.state.news.lock().await.items = Some(old.clone());
+        app.state
+            .set_news_cache(PublishedNews {
+                checked_at: None,
+                items: Some(old.clone()),
+                stale: false,
+                refreshing: false,
+            })
+            .await;
         let _ = news_response(&app.state, async { Err("fixture failure".into()) }).await;
         settled(&app.state).await;
         app.clock
-            .advance_monotonic(REFRESH_INTERVAL - Duration::from_secs(1));
+            .advance_monotonic(NEWS_REFRESH_INTERVAL - Duration::from_secs(1));
         let (_, _, Json(body)) = news_response(&app.state, std::future::pending()).await;
         assert_eq!(body.items, Some(old));
         assert!(body.stale && !body.refreshing);
@@ -542,12 +536,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn refresh_deadline_releases_single_flight_and_starts_failure_backoff() {
-        let state = AppState::new(reqwest::Client::new(), std::path::PathBuf::new());
-        let _ = news_response(&state, std::future::pending()).await;
+        let app = crate::test_support::TestApp::new().await;
+        let _ = news_response(&app.state, std::future::pending()).await;
         tokio::task::yield_now().await;
-        tokio::time::advance(REFRESH_TIMEOUT).await;
-        settled(&state).await;
-        let (_, headers, Json(body)) = news_response(&state, std::future::pending()).await;
+        tokio::time::advance(NEWS_REFRESH_TIMEOUT).await;
+        settled(&app.state).await;
+        let (_, headers, Json(body)) = news_response(&app.state, std::future::pending()).await;
         assert!(body.stale && !body.refreshing);
         assert!(headers.is_empty());
     }

@@ -1,10 +1,15 @@
 # AUD-07: package/version-scoped exposure review in SECURITY.md.
-# Full review: 2026-12-18 America/Chicago; SECURITY.md / bitcoin_price_tracker-wvo.
+# Full review: 2026-12-20 America/Chicago; SECURITY.md / bitcoin_price_tracker-wvo.
 # Review by: 2027-01-18
-# Keep reviewed findings visible in CI logs. No blanket severity/fix-state ignores.
+# Candidate runtime image is now a static x86_64-unknown-linux-musl FROM scratch
+# image containing zero Debian packages and zero dynamic .so libraries (0 active
+# candidate exceptions; enforced by scripts/verify_runtime.py).
+# Transitional exact-version matchers remain below strictly for scheduled weekly
+# scans of still-published v2.11.1 (agaddy/bitcoin_price_tracker:latest) until the
+# first static FROM scratch release replaces latest.
 show-suppressed: true
 ignore:
-  # Active candidate image (libc6 2.41-12+deb13u6 fixes CVE-2026-84243 and CVE-2026-136270).
+  # Transitional exact-version matchers for still-published v2.11.1 (deb13u6).
   - vulnerability: CVE-2026-146837
     package:
       name: '^libc6$'
@@ -34,36 +39,4 @@ ignore:
     package:
       name: libgcc-s1
       version: 14.2.0-19
-      type: deb
-  # Transitional exact-version matchers for still-published v2.11.0 (libc6 2.41-12+deb13u4)
-  # until a deb13u6 release replaces agaddy/bitcoin_price_tracker:latest.
-  - vulnerability: CVE-2026-84243
-    package:
-      name: '^libc6$'
-      version: 2.41-12+deb13u4
-      type: deb
-  - vulnerability: CVE-2026-5435
-    package:
-      name: '^libc6$'
-      version: 2.41-12+deb13u4
-      type: deb
-  - vulnerability: CVE-2026-19499
-    package:
-      name: '^libc6$'
-      version: 2.41-12+deb13u4
-      type: deb
-  - vulnerability: CVE-2026-136270
-    package:
-      name: '^libc6$'
-      version: 2.41-12+deb13u4
-      type: deb
-  - vulnerability: CVE-2026-146837
-    package:
-      name: '^libc6$'
-      version: 2.41-12+deb13u4
-      type: deb
-  - vulnerability: CVE-2026-146838
-    package:
-      name: '^libc6$'
-      version: 2.41-12+deb13u4
       type: deb

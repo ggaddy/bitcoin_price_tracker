@@ -2,10 +2,11 @@
 use std::{path::PathBuf, sync::Arc};
 
 use crate::{
-    config::{RuntimeConfig, UpstreamEndpoints, upstream_client_builder},
+    config::{RuntimeConfig, UpstreamEndpoints, rqlite_client_builder, upstream_client_builder},
     lifecycle::{serve_tracker_until, shutdown_signal},
+    rqlite::RqliteStore,
     state::AppState,
-    storage::init_db,
+    test_support::MockRqlite,
     util::SystemClock,
 };
 
@@ -33,14 +34,15 @@ async fn serve() {
         .no_proxy()
         .build()
         .unwrap();
-    let database = directory.join("prices.db");
-    assert!(!database.exists(), "fixture requires a new database");
-    init_db(database.clone()).await.unwrap();
+    let mock_rqlite = MockRqlite::start().await;
+    let rqlite = RqliteStore::new(rqlite_client_builder().build().unwrap(), mock_rqlite.url());
+    rqlite.init_schema().await.unwrap();
     let config = RuntimeConfig {
+        rqlite_url: mock_rqlite.url(),
         background_refresh: std::env::var("BTC_LOAD_BACKGROUND_REFRESH").as_deref() == Ok("1"),
         ..RuntimeConfig::default()
     };
-    let state = AppState::with_dependencies(client, database, endpoints, Arc::new(SystemClock))
+    let state = AppState::with_dependencies(client, rqlite, endpoints, Arc::new(SystemClock))
         .with_config(config.clone());
     state.warm_price_cache().await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -55,4 +57,5 @@ async fn serve() {
     serve_tracker_until(listener, state, shutdown_signal())
         .await
         .unwrap();
+    drop(mock_rqlite);
 }

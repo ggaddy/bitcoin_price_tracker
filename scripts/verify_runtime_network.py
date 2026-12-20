@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test final-image NSS and Rustls on isolated local DNS/HTTPS fixtures."""
+"""Test final-image static musl resolver and Rustls on isolated local DNS/HTTPS fixtures."""
 import argparse
 import json
 from pathlib import Path
@@ -83,8 +83,8 @@ def verify(engine, image):
             command('run', '--rm', '-v', str(repo) + ':/workspace:ro',
                     '-v', directory + ':/fixture', '-w', '/workspace',
                     '-e', 'CARGO_TARGET_DIR=/app/target', builder, 'sh', '-c',
-                    'cargo build --locked --release --example runtime_network_probe && '
-                    'cp -f /app/target/release/examples/runtime_network_probe /fixture/probe')
+                    'cargo build --locked --release --target x86_64-unknown-linux-musl --example runtime_network_probe && '
+                    'cp -f /app/target/x86_64-unknown-linux-musl/release/examples/runtime_network_probe /fixture/probe')
             certificates = [
                 ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
                  '-keyout', 'ca.key', '-out', 'ca.pem', '-subj', '/CN=Runtime Fixture CA',
@@ -123,7 +123,7 @@ def verify(engine, image):
             assert not any(key.startswith('hosts-only.runtime.test:') for key in queries), queries
             assert requests == {'hosts-only.runtime.test:8443': 1, 'dns-only.runtime.test:8443': 1}, requests
             loaded = sorted({line.removeprefix('LOADED ') for line in output.splitlines() if line.startswith('LOADED ')})
-            assert {Path(name).name for name in loaded} == {'libc.so.6', 'libm.so.6', 'libgcc_s.so.1', 'ld-linux-x86-64.so.2'}, loaded
+            assert loaded == [], f'Static scratch runtime must load zero shared libraries, got: {loaded}'
             print('\n'.join(line for line in output.splitlines() if not line.startswith('LOADED ')))
             print('Verified image:', candidate)
             print('Loaded native libraries:', json.dumps(loaded))

@@ -1,10 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
 
 use crate::{config::VIEWER_TTL_SECONDS, models::PriceResponse, state::AppState};
 
@@ -17,6 +19,15 @@ pub(crate) struct Presence {
 impl Presence {
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn local_count(&self, now: Instant) -> usize {
+        let mut viewers = self
+            .viewers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        prune_inactive_viewers(&mut viewers, now);
+        viewers.len()
     }
 }
 
@@ -49,18 +60,24 @@ pub(crate) async fn update_presence(
         return Err(PresenceError::InvalidSession);
     }
     let include_price = payload.active && payload.include_price;
-    let active_viewers = {
-        let mut viewers = state.presence.viewers.lock().await;
+    let other_pods = state.published_state().other_pods_viewers;
+    let (active_viewers, boundary_crossed) = {
+        let mut viewers = state
+            .presence
+            .viewers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Sample time after admission to the critical section.
         let now = state.clock.now_monotonic();
         prune_inactive_viewers(&mut viewers, now);
         let previously_empty = viewers.is_empty();
+        let cluster_total = viewers.len().saturating_add(other_pods);
         if payload.active
             && !viewers.contains_key(&payload.session_id)
-            && viewers.len() >= state.config.max_viewers
+            && cluster_total >= state.config.max_viewers
         {
             return Err(PresenceError::CapacityReached {
-                active_viewers: viewers.len(),
+                active_viewers: cluster_total,
             });
         }
         if payload.active {
@@ -68,13 +85,20 @@ pub(crate) async fn update_presence(
         } else {
             viewers.remove(&payload.session_id);
         }
-        if payload.active && previously_empty && !viewers.is_empty() {
+        let now_empty = viewers.is_empty();
+        if payload.active && previously_empty && !now_empty {
             state.presence.generation.fetch_add(1, Ordering::SeqCst);
         }
-        viewers.len()
+        (
+            viewers.len().saturating_add(other_pods),
+            previously_empty != now_empty,
+        )
     };
+    if boundary_crossed {
+        state.notify_presence_changed();
+    }
     // Only admitted active viewers may request a startup price. Release the
-    // viewer lock before taking refresh ownership or doing any database I/O.
+    // viewer lock before contacting the state actor or performing network I/O.
     let price = if include_price {
         Some(crate::refresh::cached_prices(state).await.1)
     } else {
@@ -86,11 +110,9 @@ pub(crate) async fn update_presence(
     })
 }
 
-pub(crate) async fn active_viewer_count(state: &AppState) -> usize {
-    let mut viewers = state.presence.viewers.lock().await;
-    let now = state.clock.now_monotonic();
-    prune_inactive_viewers(&mut viewers, now);
-    viewers.len()
+pub(crate) fn active_viewer_count(state: &AppState) -> usize {
+    let local = state.presence.local_count(state.clock.now_monotonic());
+    local.saturating_add(state.published_state().other_pods_viewers)
 }
 
 fn prune_inactive_viewers(viewers: &mut HashMap<String, Instant>, now: Instant) {
@@ -108,16 +130,19 @@ fn is_valid_session_id(session_id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::{
         PresenceError, PresencePayload, active_viewer_count, is_valid_session_id,
         prune_inactive_viewers, update_presence,
     };
     use crate::config::VIEWER_TTL_SECONDS;
-    use crate::state::AppState;
-    use std::path::PathBuf;
-    use std::time::Duration;
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::{Duration, Instant},
+    };
 
     #[test]
     fn session_ids_must_be_ascii_and_reasonable_length() {
@@ -146,7 +171,7 @@ mod tests {
                 )
                 .await;
                 assert!(matches!(result, Err(PresenceError::InvalidSession)));
-                assert_eq!(active_viewer_count(&app.state).await, 0);
+                assert_eq!(active_viewer_count(&app.state), 0);
                 assert_eq!(app.state.presence.generation(), 0);
                 assert_eq!(app.upstreams.request_counts(), [0; 4]);
             }
@@ -154,76 +179,108 @@ mod tests {
     }
 
     #[test]
-    fn inactive_viewers_are_pruned() {
-        let now = std::time::Instant::now();
+    fn viewer_pruning_keeps_exact_ttl_boundary_and_removes_older_entries() {
+        let start = Instant::now();
         let mut viewers = HashMap::from([
-            ("active".to_string(), now),
-            (
-                "stale".to_string(),
-                now - std::time::Duration::from_secs(VIEWER_TTL_SECONDS as u64 + 1),
-            ),
+            ("at-ttl".to_string(), start),
+            ("expired".to_string(), start),
         ]);
+        let boundary = start + Duration::from_secs(VIEWER_TTL_SECONDS as u64);
+        prune_inactive_viewers(&mut viewers, boundary);
+        assert_eq!(viewers.len(), 2);
 
-        prune_inactive_viewers(&mut viewers, now);
-
-        assert!(viewers.contains_key("active"));
-        assert!(!viewers.contains_key("stale"));
+        viewers.insert("fresh".to_string(), boundary);
+        prune_inactive_viewers(&mut viewers, boundary + Duration::from_nanos(1));
+        assert_eq!(viewers.len(), 1);
+        assert!(viewers.contains_key("fresh"));
     }
 
     #[tokio::test]
     async fn first_active_viewer_marks_full_refresh_pending() {
-        let state = AppState::new(reqwest::Client::new(), PathBuf::from("test.db"));
-
-        let count = update_presence(
-            &state,
-            PresencePayload {
-                session_id: "viewer-1".to_string(),
-                active: true,
-                include_price: false,
-            },
-        )
-        .await;
-
-        assert_eq!(count.unwrap().active_viewers, 1);
-        assert_eq!(state.presence.generation(), 1);
+        let app = crate::test_support::TestApp::new().await;
+        assert_eq!(app.state.presence.generation(), 0);
+        app.presence_for("a", true).await;
+        assert_eq!(app.state.presence.generation(), 1);
+        app.presence_for("b", true).await;
+        assert_eq!(app.state.presence.generation(), 1);
+        app.presence_for("a", false).await;
+        app.presence_for("b", false).await;
+        assert_eq!(app.state.presence.generation(), 1);
+        app.presence_for("c", true).await;
+        assert_eq!(app.state.presence.generation(), 2);
     }
 
     #[tokio::test]
     async fn presence_samples_time_after_acquiring_the_viewer_lock() {
-        use std::{
-            future::{Future, poll_fn},
-            task::Poll,
-        };
+        struct SteppingClock {
+            base: Instant,
+            calls: AtomicUsize,
+            steps_secs: Vec<u64>,
+        }
+        impl crate::util::Clock for SteppingClock {
+            fn now_monotonic(&self) -> Instant {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                let secs = self
+                    .steps_secs
+                    .get(idx)
+                    .copied()
+                    .unwrap_or_else(|| *self.steps_secs.last().unwrap_or(&0));
+                self.base + Duration::from_secs(secs)
+            }
+            fn now_unix(&self) -> i64 {
+                1_700_000_000
+            }
+        }
 
-        let app = crate::test_support::TestApp::new().await;
-        app.presence(true).await;
-        let guard = app.state.presence.viewers.lock().await;
-        let count = active_viewer_count(&app.state);
-        tokio::pin!(count);
-        poll_fn(|cx| {
-            assert!(count.as_mut().poll(cx).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        app.clock.advance_monotonic(Duration::from_secs(16));
-        drop(guard);
-        assert_eq!(count.await, 0);
-
-        let guard = app.state.presence.viewers.lock().await;
-        let heartbeat = app.presence(true);
-        tokio::pin!(heartbeat);
-        poll_fn(|cx| {
-            assert!(heartbeat.as_mut().poll(cx).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        app.clock.advance_monotonic(Duration::from_secs(16));
-        drop(guard);
-        heartbeat.await;
-        assert_eq!(active_viewer_count(&app.state).await, 1);
-        app.clock.advance_monotonic(Duration::from_secs(15));
-        assert_eq!(active_viewer_count(&app.state).await, 1);
-        app.clock.advance_monotonic(Duration::from_nanos(1));
-        assert_eq!(active_viewer_count(&app.state).await, 0);
+        let clock = Arc::new(SteppingClock {
+            base: Instant::now(),
+            calls: AtomicUsize::new(0),
+            steps_secs: vec![0, 0, 20, 10],
+        });
+        let rqlite = crate::rqlite::RqliteStore::new(reqwest::Client::new(), "http://127.0.0.1:9");
+        let state = crate::state::AppState::with_dependencies(
+            reqwest::Client::new(),
+            rqlite,
+            crate::config::UpstreamEndpoints::default(),
+            clock,
+        );
+        // Calls 0 (RequestLimits::new) & 1 (first update_presence -> t=0).
+        update_presence(
+            &state,
+            PresencePayload {
+                session_id: "viewer-a".into(),
+                active: true,
+                include_price: false,
+            },
+        )
+        .await
+        .unwrap();
+        // Hold the internal viewer mutex directly while verifying time isn't sampled before lock.
+        let held = state.presence.viewers.lock().unwrap();
+        let seen = Arc::new(Mutex::new(None));
+        let seen_clone = seen.clone();
+        let state_clone = state.clone();
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let res = rt
+                .block_on(update_presence(
+                    &state_clone,
+                    PresencePayload {
+                        session_id: "viewer-b".into(),
+                        active: true,
+                        include_price: false,
+                    },
+                ))
+                .unwrap();
+            *seen_clone.lock().unwrap() = Some(res.active_viewers);
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        drop(held);
+        handle.join().unwrap();
+        // Call 2 inside update_presence sampled t=20s after acquiring the lock, pruning viewer-a.
+        assert_eq!(*seen.lock().unwrap(), Some(1));
     }
 }

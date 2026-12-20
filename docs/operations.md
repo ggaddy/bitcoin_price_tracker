@@ -2,113 +2,118 @@
 
 This guide covers running `bitcoin_price_tracker` in containers, tuning runtime
 limits, configuring reverse-proxy caching, and troubleshooting common issues.
-For API wire formats and schema migration semantics, see
+For API wire formats and `rqlite` schema semantics, see
 [docs/source-contract.md](source-contract.md). For internal state machines, see
 [docs/state-machines.md](state-machines.md). For measured origin throughput,
 see [docs/load-testing.md](load-testing.md).
 
 ## Container deployment
 
-The [Dockerfile](../Dockerfile) builds a release binary and assembles a
-`FROM scratch` runtime image from a pruned, digest-pinned Debian 13 distroless
-`cc` filesystem ([scripts/prune_runtime.py](../scripts/prune_runtime.py)). The
-final image runs as UID/GID **10001:10001** with no shell, package manager, or
-build tools. It retains only the executable's four-library native dependency
-chain (`libc`, `libm`, `libgcc_s`, dynamic loader), removing unused OpenSSL,
-compression, C++/OpenMP, and libc modules. TLS uses Rustls with
-`SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`, libc supplies built-in
-files/DNS resolution, and `LC_ALL=C` is required.
+The [Dockerfile](../Dockerfile) compiles a static `x86_64-unknown-linux-musl`
+release binary and assembles a `FROM scratch` runtime image containing only
+`/usr/local/bin/bitcoin_price_tracker`, `/etc/ssl/certs/ca-certificates.crt`,
+and minimal `/etc/passwd` + `/etc/group` entries. The final image runs as
+UID/GID **10001:10001** with `LANG=C`, `LC_ALL=C`, zero Debian packages, zero
+`.so` shared libraries, and no shell, package manager, or writable local volume
+requirement. TLS uses Rustls (`aws-lc-rs`) with
+`SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`, and musl supplies built-in
+`/etc/hosts` and `/etc/resolv.conf` DNS resolution.
 
-### Named volume (recommended)
+### Local container + `rqlite` quick start
 
-A named volume is initialized with writable ownership for `10001:10001`:
+Run a local `rqlite` container and connect `bitcoin_price_tracker` via
+`RQLITE_URL`:
 
 ```bash
 docker build -t btc-matrix .
-docker volume create btc-data
-docker run -d --name btc-tracker -p 3000:3000 -v btc-data:/app/data \
+docker network create btc-net
+docker volume create btc-rqlite-data
+docker run -d --name btc-rqlite --network btc-net -v btc-rqlite-data:/rqlite/file \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  rqlite/rqlite:10.10.2 -fk
+docker run -d --name btc-tracker --network btc-net -p 3000:3000 \
+  -e RQLITE_URL=http://btc-rqlite:4001 \
   --read-only --cap-drop ALL --security-opt no-new-privileges btc-matrix
-docker exec btc-tracker bitcoin_price_tracker --healthcheck
+docker exec btc-tracker /usr/local/bin/bitcoin_price_tracker --healthcheck
+docker exec btc-tracker /usr/local/bin/bitcoin_price_tracker --readycheck
 ```
 
 Open `http://localhost:3000`. Stop gracefully with enough grace to cover the
-default 25-second HTTP/refresh drain plus 5-second SQLite cleanup:
+default 25-second HTTP/refresh drain:
 
 ```bash
 docker stop --time 35 btc-tracker
 ```
 
-### Bind mount
-
-For an existing host directory, stop any running instance and back up its
-database before upgrading. UID/GID `10001:10001` must own both the directory
-and database file so SQLite can create journal files. Prepare ownership inside
-the container engine's user namespace (also suitable for rootless Podman):
-
-```bash
-mkdir -p data
-docker run --rm --network none --user 0:0 -v "$PWD/data:/app/data" \
-  python:3.15.3-slim-bookworm@sha256:703fe652e2a2e47adbeaad9e7513221004a80f013c7c2e01a5ddccf2854c43cc \
-  chown -R 10001:10001 /app/data
-docker run -d --name btc-tracker -p 3000:3000 -v "$PWD/data:/app/data" \
-  --read-only --cap-drop ALL --security-opt no-new-privileges btc-matrix
-```
-
-### Podman and SELinux notes
+### Podman notes
 
 - Build with `podman build --format docker -t btc-matrix .` to preserve OCI
   `HEALTHCHECK` metadata, then substitute `podman` for `docker` in run commands.
-- On SELinux hosts, append an appropriate volume label (such as `:Z`) to bind
-  mounts.
 
-### Single-instance and upgrade rules
+### Multi-replica coordination and schema rules
 
-Run **one application instance per SQLite database** behind your reverse proxy.
-Viewer presence, request budgets, refresh ownership, and provider backoff are
-all process-local.
+Stateless `bitcoin_price_tracker` replicas coordinate against a single `rqlite`
+Raft cluster (`RQLITE_URL`):
 
-Startup atomically migrates unversioned databases (`PRAGMA user_version = 0`)
-to schema version `1` and refuses unsupported versions. Always back up the
-database before upgrading; see [schema migration](source-contract.md#schema-migration).
+- **Refresh leases (`refresh_leases`):** Before polling upstream exchanges or
+  RSS feeds, a replica atomically claims an expiring Raft lease keyed by
+  resource (`prices`, `news`) using its `INSTANCE_ID` (defaults to `HOSTNAME`,
+  falling back to `local`). Replicas that observe an unexpired lease held by
+  another pod skip upstream polling and synchronize from `rqlite`.
+- **Cluster viewer presence (`pod_presence`):** Each replica maintains its own
+  in-memory viewer map (`std::sync::Mutex`) and periodically publishes its
+  aggregated local active-viewer count to `pod_presence` (`<= 1` write every
+  2 seconds per pod), reading the sum of live remote pods' viewers without
+  replicating individual session heartbeats through Raft.
+- **Schema initialization:** Startup atomically initializes schema version `1`
+  in `schema_meta` via `POST /db/request?transaction` and refuses unsupported
+  newer schema versions.
 
-Kubernetes manifests and rollout evidence belong in the separate
+Kubernetes manifests (including the 3-node `rqlite` `StatefulSet`, Cilium
+network policies, and tracker `Deployment`) live in the separate
 `ggaddy/kube-lan-rke2` repository.
 
 ## Health check and graceful shutdown
 
 - **Liveness and readiness probes:** `GET /health` verifies HTTP process and
-  accept-loop liveness (`200` `{"status":"ok"}`) without touching storage, so
-  transient database failures never crash-loop a healthy container. `GET /ready`
-  verifies storage readability (without creating a missing database or
-  activating viewers/providers) and returns `503` `{"status":"unavailable"}` on
-  storage read failure or once graceful shutdown has begun.
+  accept-loop liveness (`200` `{"status":"ok"}`) without contacting `rqlite`, so
+  `rqlite` leader elections or quorum loss never crash-loop a healthy tracker
+  container. `GET /ready` verifies `rqlite` `level=weak` leader readability and
+  schema version `1` without activating viewers or providers, returning `503`
+  `{"status":"unavailable"}` on `rqlite` unavailability, Raft quorum loss, or
+  once graceful shutdown has begun.
+- **Quorum-loss read fallback:** Cached `/api/price` and `/api/news` requests
+  serve directly from memory (`tokio::sync::watch`) even when `rqlite` is down.
+  If a cold cache load encounters Raft quorum loss on `level=weak`, the store
+  falls back to `level=none` local node reads to serve retained quotes while
+  `/ready` remains `503`.
 - **Container healthchecks:** `bitcoin_price_tracker --healthcheck` and
   `bitcoin_price_tracker --readycheck` probe `/health` and `/ready`
   synchronously over loopback via `std::net::TcpStream` before initializing
   `tracing`, Tokio, or Rustls, requiring no `curl` or shell dependency.
 - **Shutdown:** On `SIGINT`/`SIGTERM`, the server stops accepting new
   connections and drains in-flight HTTP requests and any dispatched background
-  price refresh within `SHUTDOWN_SECONDS`, followed by up to 5 seconds for
-  blocking SQLite cleanup. Exceeding the drain deadline logs an error and exits
-  non-zero. Configure your orchestrator's termination grace period longer than
-  `SHUTDOWN_SECONDS + 5` (35 seconds for defaults).
+  price refresh within `SHUTDOWN_SECONDS`. Exceeding the drain deadline logs an
+  error and exits non-zero. Configure your orchestrator's termination grace
+  period longer than `SHUTDOWN_SECONDS + 5` (35 seconds for defaults).
 
 ## Configuration and limits
 
 All runtime settings are parsed in [src/config.rs](../src/config.rs) and
-[src/main.rs](../src/main.rs). Invalid numeric or bind values fail startup with
-the offending variable name.
+[src/main.rs](../src/main.rs). Invalid numeric, URL, or bind values fail startup
+with the offending variable name.
 
 | Environment variable | Default | Accepted values |
 | --- | --- | --- |
-| `DATABASE_PATH` | `data/bitcoin_prices.db` locally; `/app/data/bitcoin_prices.db` in image | Writable SQLite file path |
+| `RQLITE_URL` | `http://127.0.0.1:4001` | `http://` or `https://` `rqlite` base URL with host (no credentials, query, or fragment) |
+| `INSTANCE_ID` | `$HOSTNAME` if non-empty, else `local` | 1–128 printable ASCII identifier for `refresh_leases` and `pod_presence` |
 | `BIND_ADDRESS` | `0.0.0.0:3000` | IP address and port `1`–`65535` (IPv6 example: `[::1]:3000`) |
-| `MAX_VIEWERS` | `1000` | `1`–`100000` |
+| `MAX_VIEWERS` | `1000` | `1`–`100000` per replica |
 | `REQUESTS_PER_SECOND` | `250` | `1`–`10000` per request group |
 | `REQUEST_CONCURRENCY` | `64` | `1`–`1024` per request group |
 | `MAX_CONNECTIONS` | `512` | `1`–`4096` remote TCP connections (plus `min(MAX_CONNECTIONS, 4)` loopback slots) |
 | `SHUTDOWN_SECONDS` | `25` | `1`–`120` |
-| `BACKGROUND_REFRESH` | `true` | `true`/`1` or `false`/`0` (startup pre-warm + periodic 10s price / 5m RSS refresh independent of viewer presence) |
+| `BACKGROUND_REFRESH` | `true` | `true`/`1` or `false`/`0` (startup pre-warm + periodic 10s price / 5m RSS refresh + 2s cluster sync) |
 | `RUST_LOG` | `bitcoin_price_tracker=info` locally; `info` in image | `tracing-subscriber` env filter |
 
 ### Request budgets and connection bounds
@@ -135,10 +140,6 @@ the offending variable name.
 - **Reverse-proxy responsibility:** No limiter reads forwarded IP headers or
   maintains per-client maps. Enforce TLS and per-client abuse/fairness controls
   at the edge proxy.
-- **Capacity context:** At 1,000 tabs, 5-second polling nominally generates ~200
-  req/s each on `/api/price` and `/api/presence` (25% headroom under the 250/s
-  default). Arithmetic alone is not a throughput guarantee; see
-  [docs/load-testing.md](load-testing.md) for measured staggered vs. burst limits.
 
 ## Asset caching and reverse proxies
 
@@ -153,12 +154,6 @@ the offending variable name.
 - `GET /` references the current build's content-hashed asset URLs and sends
   `Link: rel=preload` headers (for Cloudflare `103 Early Hints`) while keeping
   strict CSP (`script-src 'self'; style-src 'self'`).
-- **Rollout and rollback retention (single-instance deployment):** Because `GET /`
-  never caches long-term in browsers and pods drain in-flight requests for
-  `SHUTDOWN_SECONDS` (default 25s, Kubernetes `terminationGracePeriodSeconds: 35`),
-  clients fetch the matching hashed assets within milliseconds of loading HTML.
-  Behind Cloudflare (`bitcoin.gaddy.it`), edge caching of immutable `/assets/*`
-  retains previous-release hashed bundles across container restarts and rollbacks.
 - `GET /` (server-rendered initial price and headlines), `/api/*`, `/health`,
   and `/ready` return `Cache-Control: no-store` and omit public CDN cache
   headers so authenticated Cloudflare Access responses are never cached publicly
@@ -169,23 +164,23 @@ the offending variable name.
 - `info` logs report startup/shutdown and provider fetch outcomes/durations;
   `debug` logs add refresh, coverage, and overload decisions. Raw viewer session
   IDs are never logged.
-- Observation timestamps use the host clock; keep node time synchronization
-  working. The container itself needs no NTP egress or clock-setting capability.
+- Observation and lease timestamps use the host clock; keep node time
+  synchronization working across `rqlite` and tracker nodes. The container
+  itself needs no NTP egress or clock-setting capability.
 
 ## Troubleshooting
 
-- **SQLite permission errors:** Stop the container, then verify UID/GID
-  `10001:10001` owns both the mounted data directory and `bitcoin_prices.db`
-  (plus WAL/journal files).
-- **Unhealthy container:** Inspect container logs, run
-  `bitcoin_price_tracker --healthcheck` and `bitcoin_price_tracker --readycheck`
-  inside the container, and check database readability and `BIND_ADDRESS`.
+- **Unready container (`/ready` returns `503`):** Inspect container logs, run
+  `/usr/local/bin/bitcoin_price_tracker --healthcheck` and
+  `/usr/local/bin/bitcoin_price_tracker --readycheck`, and verify `RQLITE_URL`
+  reachability and `rqlite` Raft leader election (`/readyz`).
 - **HTTP `429` or busy `503`:** Check viewer/request budgets and proxy traffic.
   These limits do not bypass upstream provider cooldowns; normal dashboard
   retries handle them.
-- **No price updates (`STALE` or `UNAVAILABLE`):** At least one visible
-  dashboard tab must send `POST /api/presence` heartbeats. Check `provider_health`
-  in `GET /api/price` and outbound HTTPS connectivity; `STALE` prices can
-  coexist with a `200` `/health` response.
-- **Unsupported schema version:** Startup refuses newer database schemas instead
-  of rewriting them; run a matching application version or restore a backup.
+- **No price updates (`STALE` or `UNAVAILABLE`):** Check `provider_health` in
+  `GET /api/price`, `rqlite` write health, and outbound HTTPS connectivity;
+  `STALE` prices and `rqlite` outages can coexist with a `200` `/health`
+  response.
+- **Unsupported schema version:** Startup refuses newer `rqlite` `schema_meta`
+  versions instead of rewriting them; run a matching application version or
+  restore an `rqlite` backup.

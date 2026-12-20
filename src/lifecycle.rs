@@ -148,15 +148,24 @@ pub(crate) async fn serve_tracker_until(
     let bg_task = state.config.background_refresh.then(|| {
         let state = state.clone();
         tokio::spawn(async move {
-            let interval = Duration::from_secs(crate::config::REFRESH_INTERVAL_SECONDS as u64);
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let refresh_interval =
+                Duration::from_secs(crate::config::REFRESH_INTERVAL_SECONDS as u64);
+            let mut refresh_ticker = tokio::time::interval(refresh_interval);
+            refresh_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut sync_ticker = tokio::time::interval(Duration::from_secs(2));
+            sync_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     biased;
                     _ = bg_stop_rx.changed() => break,
-                    _ = ticker.tick() => {
-                        if state.refresh.is_stopping() {
+                    _ = sync_ticker.tick() => {
+                        if state.is_stopping() {
+                            break;
+                        }
+                        state.trigger_cluster_sync();
+                    }
+                    _ = refresh_ticker.tick() => {
+                        if state.is_stopping() {
                             break;
                         }
                         tokio::select! {
@@ -175,7 +184,7 @@ pub(crate) async fn serve_tracker_until(
     let deadline = OnceLock::new();
     let stop = async {
         shutdown.await;
-        state.refresh.stop();
+        state.stop();
         let _ = bg_stop_tx.send(true);
         let _ = deadline.set(tokio::time::Instant::now() + grace);
     };
@@ -190,10 +199,10 @@ pub(crate) async fn serve_tracker_until(
     if let Some(task) = bg_task {
         let _ = task.await;
     }
-    // Background price work owns the refresh guard through its database commit.
+    // Background price work owns the refresh reservation through its rqlite commit.
     // Drain it within the same shutdown budget, not an additional grace period.
     if let Some(deadline) = deadline.get() {
-        state.refresh.drain_until(*deadline).await?;
+        state.drain_until(*deadline).await?;
     }
     Ok(())
 }
