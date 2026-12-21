@@ -1756,9 +1756,138 @@ async fn refresh_lease_and_pod_presence_coordinate_across_two_tracker_instances(
         .try_acquire_lease("prices", "test-pod-b", TEST_NOW + 10, 15)
         .await
         .unwrap();
-    assert!(acquired.is_some());
+    assert_eq!(acquired, crate::rqlite::LeaseAttempt::Acquired);
     let counts_before = app.upstreams.request_counts();
     let (status, _) = app.refresh_and_price().await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(app.upstreams.request_counts(), counts_before);
+}
+
+#[tokio::test]
+async fn two_replicas_alternating_refreshes_cover_all_providers_without_duplicates_or_staleness() {
+    let app = TestApp::new().await;
+    let pod_b = crate::state::AppState::with_dependencies(
+        app.state.client.clone(),
+        app.state.rqlite.clone(),
+        app.upstreams.endpoints(),
+        app.clock.clone(),
+    )
+    .with_config(crate::config::RuntimeConfig {
+        rqlite_url: app.rqlite.url(),
+        instance_id: "test-pod-b".to_string(),
+        ..Default::default()
+    });
+
+    // Helper to wait for a pod's state actor to finish any background refresh and sync from rqlite.
+    async fn sync_pod(pod: &crate::state::AppState, expected_fetched_at: i64) {
+        let rx = pod.subscribe_state();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            pod.trigger_cluster_sync();
+            let current = rx.borrow().clone();
+            if !current.price_refreshing
+                && current
+                    .price_state
+                    .as_ref()
+                    .and_then(|s| s.snapshot.as_ref())
+                    .is_some_and(|snap| snap.fetched_at_unix >= expected_fetched_at)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "pod did not sync snapshot fetched_at_unix >= {expected_fetched_at}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn run_bg_refresh(pod: &crate::state::AppState) {
+        crate::refresh::trigger_background_refresh(pod).await;
+        pod.drain_until(tokio::time::Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap();
+    }
+
+    // Initial full warm-up on pod-a, then sync pod-b and finish pod-b's one-time startup generation.
+    run_bg_refresh(&app.state).await;
+    assert_eq!(app.upstreams.request_counts(), [1; 4]);
+    sync_pod(&pod_b, TEST_NOW).await;
+    app.clock.advance(Duration::from_secs(10));
+    run_bg_refresh(&pod_b).await;
+    assert_eq!(app.upstreams.request_counts(), [2; 4]);
+    sync_pod(&app.state, TEST_NOW + 10).await;
+
+    // Now alternate 8 single-source background refreshes across pod-a and pod-b every 10s.
+    // Every 4 steps must visit each provider exactly once (no duplicate round-robin), keeping
+    // status LIVE and max quote age <= 40s throughout.
+    let mut elapsed = 10_i64;
+    for step in 0..8 {
+        elapsed += 10;
+        app.clock.advance(Duration::from_secs(10));
+        let (active, peer) = if step % 2 == 0 {
+            (&app.state, &pod_b)
+        } else {
+            (&pod_b, &app.state)
+        };
+        run_bg_refresh(active).await;
+        sync_pod(peer, TEST_NOW + elapsed).await;
+
+        let (status, body) = app.price().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "LIVE", "degraded at step {step}: {body}");
+        assert_eq!(body["coverage"]["fresh_source_count"], 4);
+        for source in body["sources"].as_array().unwrap() {
+            let age = source["age_seconds"].as_i64().unwrap();
+            assert!(
+                age <= 40,
+                "provider {} aged to {age}s at step {step}",
+                source["source"]
+            );
+        }
+        if step == 3 {
+            assert_eq!(app.upstreams.request_counts(), [3, 3, 3, 3]);
+        }
+    }
+    assert_eq!(app.upstreams.request_counts(), [4, 4, 4, 4]);
+}
+
+#[tokio::test]
+async fn leased_out_replica_recovers_promptly_at_lease_expiry_without_skipping_source() {
+    let app = TestApp::new().await;
+    app.presence(true).await;
+    assert_eq!(app.refresh_and_price().await.0, StatusCode::OK);
+    assert_eq!(app.upstreams.request_counts(), [1; 4]);
+
+    // Peer holds a 3-second lease starting at +10s (expires at +13s).
+    app.clock.advance(Duration::from_secs(10));
+    let acquired = app
+        .state
+        .rqlite
+        .try_acquire_lease("prices", "peer-pod", TEST_NOW + 10, 3)
+        .await
+        .unwrap();
+    assert_eq!(acquired, crate::rqlite::LeaseAttempt::Acquired);
+
+    // pod-a attempts a refresh at +10s, sees the peer lease, and does not call upstreams.
+    let (_, during_lease) = app.refresh_and_price().await;
+    assert_eq!(during_lease["status"], "LIVE");
+    assert_eq!(app.upstreams.request_counts(), [1; 4]);
+
+    // At +12s (still before lease expiry), pod-a respects remote_lease_until without hammering rqlite.
+    app.clock.advance(Duration::from_secs(2));
+    let (_, still_leased) = app.refresh_and_price().await;
+    assert!(
+        still_leased["refresh_skipped_reason"]
+            .as_str()
+            .unwrap()
+            .contains("lease")
+    );
+    assert_eq!(app.upstreams.request_counts(), [1; 4]);
+
+    // At +13s (lease expired), pod-a immediately refreshes CoinGecko without waiting until +20s.
+    app.clock.advance(Duration::from_secs(1));
+    let (_, after_lease) = app.refresh_and_price().await;
+    assert_eq!(after_lease["refresh_succeeded"], true);
+    assert_eq!(app.upstreams.request_counts(), [2, 1, 1, 1]);
 }

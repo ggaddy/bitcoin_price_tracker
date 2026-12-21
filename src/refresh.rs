@@ -8,7 +8,7 @@ use crate::{
     config::{REFRESH_INTERVAL_SECONDS, SOURCE_MAX_AGE_SECONDS},
     errors::{ProviderError, ProviderErrorKind, RetryAfter},
     freshness::evaluate_quotes,
-    models::{PriceResponse, PriceStatus},
+    models::{LastAttempt, PriceResponse, PriceStatus, is_valid_price},
     presence::active_viewer_count,
     pricing::UpstreamSource,
     rqlite::{SnapshotRecord, StoredPriceState},
@@ -261,7 +261,89 @@ pub(crate) async fn trigger_background_refresh(state: &AppState) {
     if state.is_stopping() {
         return;
     }
+    let fast = state.published_state();
+    if let Some(price_state) = fast.price_state.as_ref() {
+        if fast.price_refreshing {
+            return;
+        }
+        if let Some(snapshot) = price_state.snapshot.as_ref()
+            && snapshot_age_seconds(snapshot, state.clock.now_unix())
+                .is_some_and(|age| age < REFRESH_INTERVAL_SECONDS)
+        {
+            return;
+        }
+    }
     let _ = state.inspect_price(true).await;
+}
+
+pub(crate) async fn trigger_viewer_refresh(state: &AppState) {
+    if state.is_stopping() {
+        return;
+    }
+    let fast = state.published_state();
+    let active_viewers = active_viewer_count(state);
+    if fast.price_state.is_some()
+        && (fast.price_refreshing
+            || refresh_skip_reason(
+                active_viewers,
+                fast.price_state
+                    .as_ref()
+                    .and_then(|s| s.snapshot.as_ref())
+                    .and_then(|snap| snapshot_age_seconds(snap, state.clock.now_unix())),
+            )
+            .is_some())
+    {
+        return;
+    }
+    let _ = state.inspect_price(false).await;
+}
+
+pub(crate) fn provider_refresh_timestamps(
+    stored: Option<&StoredPriceState>,
+    now_unix: i64,
+) -> [Option<i64>; 4] {
+    let Some(stored) = stored else {
+        return [None; 4];
+    };
+    std::array::from_fn(|index| {
+        let source = UpstreamSource::ALL[index];
+        let health = stored
+            .provider_health
+            .iter()
+            .find(|record| record.source == source.name())
+            .map(|record| &record.last_attempt);
+        match health {
+            Some(LastAttempt::Success { .. }) => stored
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| {
+                    snapshot
+                        .sources
+                        .iter()
+                        .filter(|quote| {
+                            quote.source == source.name() && is_valid_price(quote.price_usd)
+                        })
+                        .filter_map(|quote| quote.last_success_at_unix)
+                        .max()
+                })
+                .filter(|&obs| obs <= now_unix),
+            Some(LastAttempt::Failure {
+                attempted_at_unix, ..
+            }) => Some(*attempted_at_unix).filter(|&ts| ts <= now_unix),
+            Some(LastAttempt::Unknown) | None => None,
+        }
+    })
+}
+
+fn effective_attempt_unix(stored: Option<i64>, local: Option<i64>, now_unix: i64) -> Option<i64> {
+    let stored = stored.filter(|&ts| ts <= now_unix);
+    let local = local.filter(|&ts| ts <= now_unix);
+    match (stored, local) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 pub(crate) fn snapshot_age_seconds(snapshot: &SnapshotRecord, now: i64) -> Option<i64> {
@@ -293,11 +375,20 @@ pub(crate) fn refresh_skip_reason(
     None
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RefreshRollback {
+    next_source: usize,
+    last_attempt: Option<Instant>,
+    next_eligible: [Option<Instant>; 4],
+}
+
 #[derive(Default)]
 pub(crate) struct RefreshCoordinator {
     next_source: usize,
     last_attempt: Option<Instant>,
+    remote_lease_until: Option<Instant>,
     next_eligible: [Option<Instant>; 4],
+    local_last_attempt_unix: [Option<i64>; 4],
     consecutive_failures: [u32; 4],
     completed_generation: u64,
 }
@@ -306,6 +397,7 @@ pub(crate) struct RefreshCoordinator {
 pub(crate) struct RefreshPlan {
     pub(crate) sources: Vec<UpstreamSource>,
     pub(crate) generation: Option<u64>,
+    pub(crate) rollback: RefreshRollback,
 }
 
 impl RefreshCoordinator {
@@ -314,8 +406,14 @@ impl RefreshCoordinator {
     pub(crate) fn begin(
         &mut self,
         now: Instant,
+        now_unix: i64,
         requested_generation: u64,
+        stored_attempts: [Option<i64>; 4],
     ) -> Result<RefreshPlan, &'static str> {
+        if self.remote_lease_until.is_some_and(|until| now < until) {
+            return Err("Refresh skipped: another replica holds the active refresh lease.");
+        }
+
         let interval = Duration::from_secs(REFRESH_INTERVAL_SECONDS as u64);
         if self
             .last_attempt
@@ -327,24 +425,40 @@ impl RefreshCoordinator {
         }
 
         let full_refresh = requested_generation != self.completed_generation;
-        let mut sources = Vec::new();
-        for offset in 0..UpstreamSource::ALL.len() {
-            let index = if full_refresh {
-                offset
-            } else {
-                (self.next_source + offset) % UpstreamSource::ALL.len()
-            };
-            if self.next_eligible[index].is_none_or(|eligible| now >= eligible) {
-                sources.push(UpstreamSource::ALL[index]);
-                if !full_refresh {
-                    break;
-                }
-            }
-        }
+        let sources = if full_refresh {
+            UpstreamSource::ALL
+                .into_iter()
+                .filter(|source| {
+                    self.next_eligible[source.index()].is_none_or(|eligible| now >= eligible)
+                })
+                .collect()
+        } else {
+            // Across stateless replicas sharing rqlite, choose the least-recently-refreshed
+            // eligible provider so pods do not duplicate each other's local round-robin cursor;
+            // fall back to local rotation order on ties.
+            (0..UpstreamSource::ALL.len())
+                .map(|offset| (self.next_source + offset) % UpstreamSource::ALL.len())
+                .filter(|&index| self.next_eligible[index].is_none_or(|eligible| now >= eligible))
+                .min_by_key(|&index| {
+                    effective_attempt_unix(
+                        stored_attempts[index],
+                        self.local_last_attempt_unix[index],
+                        now_unix,
+                    )
+                })
+                .map(|index| vec![UpstreamSource::ALL[index]])
+                .unwrap_or_default()
+        };
         if sources.is_empty() {
             return Err("Refresh skipped: all providers are waiting before another attempt.");
         }
 
+        let rollback = RefreshRollback {
+            next_source: self.next_source,
+            last_attempt: self.last_attempt,
+            next_eligible: self.next_eligible,
+        };
+        self.remote_lease_until = None;
         self.last_attempt = Some(now);
         for source in &sources {
             let index = source.index();
@@ -354,7 +468,24 @@ impl RefreshCoordinator {
         Ok(RefreshPlan {
             sources,
             generation: full_refresh.then_some(requested_generation),
+            rollback,
         })
+    }
+
+    pub(crate) fn release_leased_out(
+        &mut self,
+        plan: &RefreshPlan,
+        now: Instant,
+        now_unix: i64,
+        lease_until_unix: i64,
+    ) {
+        self.next_source = plan.rollback.next_source;
+        self.last_attempt = plan.rollback.last_attempt;
+        self.next_eligible = plan.rollback.next_eligible;
+        let remaining_secs = lease_until_unix
+            .saturating_sub(now_unix)
+            .clamp(1, REFRESH_INTERVAL_SECONDS) as u64;
+        self.remote_lease_until = Some(now + Duration::from_secs(remaining_secs));
     }
 
     pub(crate) fn complete(
@@ -366,6 +497,7 @@ impl RefreshCoordinator {
     ) {
         for source in &plan.sources {
             let index = source.index();
+            self.local_last_attempt_unix[index] = Some(now_unix);
             if let Some(error) = failures.iter().find(|error| error.provider == *source) {
                 let count = self.consecutive_failures[index].saturating_add(1).min(6);
                 self.consecutive_failures[index] = count;
@@ -419,7 +551,7 @@ mod tests {
         let mut now = Instant::now();
         for (attempt, seconds) in [10, 20, 40, 80, 160, 300, 300].into_iter().enumerate() {
             let generation = attempt as u64 + 1;
-            let plan = coordinator.begin(now, generation).unwrap();
+            let plan = coordinator.begin(now, 0, generation, [None; 4]).unwrap();
             assert!(plan.sources.contains(&UpstreamSource::CoinGecko));
             coordinator.complete(&plan, &[http_failure(None)], now, 0);
             assert_eq!(
@@ -428,10 +560,10 @@ mod tests {
             );
             now += Duration::from_secs(seconds);
         }
-        let plan = coordinator.begin(now, 8).unwrap();
+        let plan = coordinator.begin(now, 0, 8, [None; 4]).unwrap();
         coordinator.complete(&plan, &[], now, 0);
         now += Duration::from_secs(10);
-        let plan = coordinator.begin(now, 9).unwrap();
+        let plan = coordinator.begin(now, 0, 9, [None; 4]).unwrap();
         coordinator.complete(&plan, &[http_failure(None)], now, 0);
         assert_eq!(
             coordinator.next_eligible[0],
@@ -457,7 +589,7 @@ mod tests {
         ] {
             let mut coordinator = RefreshCoordinator::default();
             let now = Instant::now();
-            let plan = coordinator.begin(now, 1).unwrap();
+            let plan = coordinator.begin(now, 1000, 1, [None; 4]).unwrap();
             coordinator.complete(&plan, &[http_failure(hint)], now, 1000);
             assert_eq!(
                 coordinator.next_eligible[0],
@@ -470,7 +602,7 @@ mod tests {
     fn cooling_provider_is_skipped_until_exact_deadline() {
         let mut coordinator = RefreshCoordinator::default();
         let start = Instant::now();
-        let plan = coordinator.begin(start, 1).unwrap();
+        let plan = coordinator.begin(start, 0, 1, [None; 4]).unwrap();
         coordinator.complete(
             &plan,
             &[http_failure(Some(RetryAfter::Delay(Duration::from_secs(
@@ -480,13 +612,13 @@ mod tests {
             0,
         );
         let second = coordinator
-            .begin(start + Duration::from_secs(10), 1)
+            .begin(start + Duration::from_secs(10), 0, 1, [None; 4])
             .unwrap();
         assert_eq!(second.sources, vec![UpstreamSource::Coinbase]);
         coordinator.complete(&second, &[], start + Duration::from_secs(10), 0);
 
         let third = coordinator
-            .begin(start + Duration::from_secs(24), 2)
+            .begin(start + Duration::from_secs(24), 0, 2, [None; 4])
             .unwrap();
         assert_eq!(
             third.sources,
@@ -499,7 +631,7 @@ mod tests {
         coordinator.complete(&third, &[], start + Duration::from_secs(24), 0);
 
         let fourth = coordinator
-            .begin(start + Duration::from_secs(34), 3)
+            .begin(start + Duration::from_secs(34), 0, 3, [None; 4])
             .unwrap();
         assert_eq!(fourth.sources, UpstreamSource::ALL);
     }
@@ -508,13 +640,13 @@ mod tests {
     fn attempts_rotate_without_requiring_a_successful_snapshot() {
         let mut coordinator = RefreshCoordinator::default();
         let mut now = Instant::now();
-        let initial = coordinator.begin(now, 1).unwrap();
+        let initial = coordinator.begin(now, 0, 1, [None; 4]).unwrap();
         assert_eq!(initial.sources, UpstreamSource::ALL);
         coordinator.complete(&initial, &[], now, 0);
 
         for expected in UpstreamSource::ALL {
             now += Duration::from_secs(10);
-            let plan = coordinator.begin(now, 1).unwrap();
+            let plan = coordinator.begin(now, 0, 1, [None; 4]).unwrap();
             assert_eq!(plan.sources, vec![expected]);
             coordinator.complete(
                 &plan,
@@ -535,7 +667,7 @@ mod tests {
     fn no_eligible_provider_does_not_consume_an_attempt_or_activation() {
         let mut coordinator = RefreshCoordinator::default();
         let start = Instant::now();
-        let plan = coordinator.begin(start, 1).unwrap();
+        let plan = coordinator.begin(start, 0, 1, [None; 4]).unwrap();
         let failures: Vec<_> = UpstreamSource::ALL
             .into_iter()
             .map(|provider| ProviderError {
@@ -550,14 +682,135 @@ mod tests {
 
         assert!(
             coordinator
-                .begin(start + Duration::from_secs(10), 2)
+                .begin(start + Duration::from_secs(10), 0, 2, [None; 4])
                 .unwrap_err()
                 .contains("waiting")
         );
         let recovered = coordinator
-            .begin(start + Duration::from_secs(30), 2)
+            .begin(start + Duration::from_secs(30), 0, 2, [None; 4])
             .unwrap();
         assert_eq!(recovered.sources, UpstreamSource::ALL);
+    }
+
+    #[test]
+    fn stalest_provider_is_selected_from_shared_timestamps_and_respects_failed_attempts() {
+        use crate::models::{ErrorCategory, ProviderHealth, QuoteKind, SourceError, StoredQuote};
+
+        let stored = StoredPriceState {
+            snapshot: Some(SnapshotRecord {
+                fetched_at_unix: 1030,
+                sources: vec![
+                    StoredQuote {
+                        source: "CoinGecko".into(),
+                        price_usd: 50_000.0,
+                        last_success_at_unix: Some(1000),
+                        quote_kind: QuoteKind::Aggregate,
+                    },
+                    StoredQuote {
+                        source: "Coinbase".into(),
+                        price_usd: 50_000.0,
+                        last_success_at_unix: Some(1010),
+                        quote_kind: QuoteKind::Spot,
+                    },
+                    StoredQuote {
+                        source: "Kraken".into(),
+                        price_usd: 50_000.0,
+                        last_success_at_unix: Some(1030),
+                        quote_kind: QuoteKind::LastTrade,
+                    },
+                    StoredQuote {
+                        source: "Gemini".into(),
+                        price_usd: 50_000.0,
+                        last_success_at_unix: Some(1020),
+                        quote_kind: QuoteKind::Bid,
+                    },
+                ],
+                warnings: Vec::new(),
+                refreshed_source: Some("Kraken".into()),
+            }),
+            provider_health: vec![
+                // CoinGecko failed recently (at 1035), so its old retained quote (1000)
+                // must not starve healthy Coinbase (1010).
+                ProviderHealth {
+                    source: "CoinGecko".into(),
+                    last_attempt: LastAttempt::Failure {
+                        attempted_at_unix: 1035,
+                        error: SourceError {
+                            category: ErrorCategory::Timeout,
+                            message: "timeout".into(),
+                            http_status: None,
+                        },
+                    },
+                },
+                ProviderHealth {
+                    source: "Coinbase".into(),
+                    last_attempt: LastAttempt::Success {
+                        attempted_at_unix: 1010,
+                    },
+                },
+                ProviderHealth {
+                    source: "Kraken".into(),
+                    last_attempt: LastAttempt::Success {
+                        attempted_at_unix: 1030,
+                    },
+                },
+                ProviderHealth {
+                    source: "Gemini".into(),
+                    last_attempt: LastAttempt::Success {
+                        attempted_at_unix: 1020,
+                    },
+                },
+            ],
+        };
+        let attempts = provider_refresh_timestamps(Some(&stored), 1040);
+        assert_eq!(attempts, [Some(1035), Some(1010), Some(1030), Some(1020)]);
+
+        let mut coordinator = RefreshCoordinator::default();
+        let start = Instant::now();
+        let initial = coordinator.begin(start, 1000, 1, [Some(1000); 4]).unwrap();
+        coordinator.complete(&initial, &[], start, 1000);
+
+        // Even though local next_source points at CoinGecko (0), Coinbase (1010) is oldest.
+        let plan = coordinator
+            .begin(start + Duration::from_secs(10), 1040, 1, attempts)
+            .unwrap();
+        assert_eq!(plan.sources, vec![UpstreamSource::Coinbase]);
+
+        // Future or unknown timestamps are treated as needing refresh immediately.
+        let with_future = [Some(1050), Some(1010), Some(1030), Some(1020)];
+        let plan_future = coordinator
+            .begin(start + Duration::from_secs(20), 1040, 1, with_future)
+            .unwrap();
+        assert_eq!(plan_future.sources, vec![UpstreamSource::CoinGecko]);
+    }
+
+    #[test]
+    fn leased_out_refresh_restores_coordinator_state_and_tracks_remote_lease() {
+        let mut coordinator = RefreshCoordinator::default();
+        let start = Instant::now();
+        let initial = coordinator.begin(start, 1000, 1, [None; 4]).unwrap();
+        coordinator.complete(&initial, &[], start, 1000);
+
+        // Attempt at +10s loses the Raft lease, which expires in 3 seconds (at unix 1013).
+        let t10 = start + Duration::from_secs(10);
+        let lost = coordinator.begin(t10, 1010, 1, [Some(1000); 4]).unwrap();
+        assert_eq!(lost.sources, vec![UpstreamSource::CoinGecko]);
+        coordinator.release_leased_out(&lost, t10, 1010, 1013);
+
+        // Blocked while the peer holds the lease, without hammering rqlite.
+        assert!(
+            coordinator
+                .begin(start + Duration::from_secs(12), 1012, 1, [Some(1000); 4])
+                .unwrap_err()
+                .contains("lease")
+        );
+
+        // Immediately eligible at +13s (when the peer lease expires) without skipping CoinGecko
+        // or waiting a full 10s local attempt interval from +10s.
+        let recovered = coordinator
+            .begin(start + Duration::from_secs(13), 1013, 1, [Some(1000); 4])
+            .unwrap();
+        assert_eq!(recovered.sources, vec![UpstreamSource::CoinGecko]);
     }
 
     #[test]

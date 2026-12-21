@@ -148,9 +148,11 @@ pub(crate) async fn serve_tracker_until(
     let bg_task = state.config.background_refresh.then(|| {
         let state = state.clone();
         tokio::spawn(async move {
-            let refresh_interval =
-                Duration::from_secs(crate::config::REFRESH_INTERVAL_SECONDS as u64);
-            let mut refresh_ticker = tokio::time::interval(refresh_interval);
+            // Check refresh eligibility every second instead of matching the 10-second
+            // refresh gate exactly; trigger_background_refresh fast-paths on the watch
+            // snapshot while the 10s snapshot/coordinator/lease gates enforce cadence,
+            // avoiding microsecond or integer-second boundary skips across replicas.
+            let mut refresh_ticker = tokio::time::interval(Duration::from_secs(1));
             refresh_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut sync_ticker = tokio::time::interval(Duration::from_secs(2));
             sync_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

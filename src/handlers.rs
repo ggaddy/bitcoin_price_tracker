@@ -19,7 +19,6 @@ use tokio_stream::wrappers::ReceiverStream;
 use tracing::warn;
 
 use crate::{
-    config::REFRESH_INTERVAL_SECONDS,
     news::{
         NEWS_REFRESH_INTERVAL, cached_news_snapshot, project_published_news, trigger_news_refresh,
         trigger_or_read_news,
@@ -28,7 +27,9 @@ use crate::{
         PresenceError, PresencePayload, PresenceResponse, StreamPresenceGuard, active_viewer_count,
         admit_stream,
     },
-    refresh::{cached_prices, project_published_price, read_cached_price_snapshot},
+    refresh::{
+        cached_prices, project_published_price, read_cached_price_snapshot, trigger_viewer_refresh,
+    },
     state::{AppState, PublishedState},
     ui::{preload_link_header, render_index_html},
 };
@@ -178,7 +179,7 @@ async fn sse_events(State(state): State<AppState>) -> Response {
 
     let task_state = state.clone();
     tokio::spawn(async move {
-        let cadence_period = Duration::from_secs(REFRESH_INTERVAL_SECONDS as u64);
+        let cadence_period = Duration::from_secs(2);
         let mut cadence_tick =
             tokio::time::interval_at(tokio::time::Instant::now() + cadence_period, cadence_period);
         cadence_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -209,7 +210,7 @@ async fn sse_events(State(state): State<AppState>) -> Response {
                     if task_state.is_stopping() {
                         break;
                     }
-                    let _ = task_state.inspect_price(false).await;
+                    trigger_viewer_refresh(&task_state).await;
                     let published = task_state.published_state();
                     let news_expired = published.news.checked_at.is_none_or(|at| {
                         task_state.clock.now_monotonic().saturating_duration_since(at)

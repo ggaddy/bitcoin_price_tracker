@@ -213,22 +213,25 @@ and `refresh_merges_the_latest_stored_observations_at_commit_time`.
 
 ## 6. Rotation, activation and provider cooldowns
 
-Implementation: `RefreshCoordinator::{begin, complete}` in `refresh.rs`.
+Implementation: `RefreshCoordinator::{begin, release_leased_out, complete}` in `refresh.rs`.
 
-State: rotation cursor, optional `last_attempt`, four optional `next_eligible`
-deadlines, four failure counters capped at 6, and `completed_generation`.
-`PendingFull` means requested generation differs from completed generation;
-`Rotating` means they match. Each provider is `Eligible` or `Cooling`.
+State: rotation tie-break cursor, optional `last_attempt`, optional
+`remote_lease_until`, four optional `next_eligible` deadlines, four
+`local_last_attempt_unix` timestamps, four failure counters capped at 6, and
+`completed_generation`. `PendingFull` means requested generation differs from
+completed generation; `Rotating` means they match. Each provider is `Eligible`
+or `Cooling`.
 
 | From | Event / guard | To / effects |
 | --- | --- | --- |
-| Any | Last attempt less than 10s ago | No plan, no state mutation |
+| Any | `remote_lease_until` in future or last attempt less than 10s ago | No plan, no state mutation |
 | PendingFull | Gate open | Select every currently eligible provider in configured order |
-| Rotating | Gate open | Select first eligible provider from rotation cursor, wrapping once |
+| Rotating | Gate open | Select the eligible provider with the oldest shared/local attempt timestamp (unknown or future timestamps first), breaking ties from the rotation cursor |
 | Either | No eligible providers | No plan; do not consume attempt or pending generation |
-| Either | Nonempty selection | Record last attempt; install start+10s eligibility for selected providers; advance cursor past each selection |
-| Attempted provider | Completed success, even if storage fails | Reset its failure counter; retain preinstalled minimum deadline |
-| Attempted provider | Completed failure | Increment capped counter; cooldown from batch completion is 10/20/40/80/160/300s, then 300s |
+| Either | Nonempty selection | Save rollback checkpoint; clear `remote_lease_until`; record last attempt; install start+10s eligibility for selected providers; advance cursor past each selection |
+| Dispatched | Raft `prices` lease held by another replica (`HeldByOther`) | `release_leased_out`: restore cursor, `last_attempt`, and `next_eligible` from checkpoint; set `remote_lease_until` to `now + clamp(lease_until_unix - now_unix, 1..=10s)` |
+| Attempted provider | Completed success, even if storage fails | Record `local_last_attempt_unix`; reset its failure counter; retain preinstalled minimum deadline |
+| Attempted provider | Completed failure | Record `local_last_attempt_unix`; increment capped counter; cooldown from batch completion is 10/20/40/80/160/300s, then 300s |
 | Failed provider | Valid representable `Retry-After` longer than backoff | Extend cooldown to that delay; absolute date converted using completion Unix time |
 | Failed provider | Invalid, past or unrepresentable hint | Use normal backoff (past/zero hints cannot shorten it) |
 | Full plan | Completion | Record the plan's generation, never a newer concurrently requested generation |
@@ -236,17 +239,27 @@ deadlines, four failure counters capped at 6, and `completed_generation`.
 
 Invariants: activation cannot bypass global cadence or provider cooldowns. A
 full plan can be partial when other providers are cooling; finishing it consumes
-that epoch, not a promise that all providers succeeded. Failure counters follow
-provider results independently of SQLite success. No autonomous retry occurs
-when viewers/readers disappear. Unknown/future snapshot age does not suppress
-refresh indefinitely, but also does not bypass monotonic attempt gates.
+that epoch, not a promise that all providers succeeded. Across multiple replicas
+sharing `rqlite`, stalest-first selection using shared `provider_health` and
+quote observation timestamps prevents pods from duplicating each other's local
+round-robin cursor while preventing a recently-failed provider from starving
+healthy providers. Background refresh polls eligibility at 1s (with a lock-free
+watch fast-path) so microsecond or integer-second boundary races against the 10s
+gates recover within 1s instead of stalling an entire 10s tick. Failure counters
+follow provider results independently of `rqlite` success. No autonomous retry
+occurs when viewers/readers disappear and `background_refresh` is disabled.
+Unknown/future snapshot age does not suppress refresh indefinitely, but also
+does not bypass monotonic attempt gates.
 
 Evidence: coordinator tests for exact eligibility, retry hints and overflow,
-capped backoff/reset, rotation on failure, and all-providers-cooling; route tests
+capped backoff/reset, rotation on failure, stalest-first selection, leased-out
+rollback, and all-providers-cooling; route tests
 `all_rate_limited_providers_wait_without_consuming_pending_activation`,
 `rate_limited_provider_does_not_block_healthy_rotation_or_lose_retry_on_write_failure`,
-`restart_resets_retry_state_but_preserves_partial_snapshot_success_gate`, and
-`failed_attempt_frequency_does_not_increase_with_viewer_count_or_request_bursts`.
+`restart_resets_retry_state_but_preserves_partial_snapshot_success_gate`,
+`failed_attempt_frequency_does_not_increase_with_viewer_count_or_request_bursts`,
+`two_replicas_alternating_refreshes_cover_all_providers_without_duplicates_or_staleness`, and
+`leased_out_replica_recovers_promptly_at_lease_expiry_without_skipping_source`.
 
 ## 7. Provider attempt and validation
 
