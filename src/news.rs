@@ -12,7 +12,10 @@ use crate::state::AppState;
 pub(crate) const NEWS_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const MAX_FEED_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const NEWS_REFRESH_TIMEOUT: Duration = Duration::from_secs(12);
-const MAX_HEADLINES: usize = 30;
+pub(crate) const MAX_HEADLINES: usize = 30;
+const MAX_TITLE_BYTES: usize = 2048;
+const MAX_LINK_BYTES: usize = 4096;
+const MAX_DATE_BYTES: usize = 128;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(crate) struct NewsItem {
@@ -20,6 +23,20 @@ pub(crate) struct NewsItem {
     pub(crate) link: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) pub_date: Option<String>,
+}
+
+impl NewsItem {
+    pub(crate) fn valid(&self) -> bool {
+        !self.title.trim().is_empty()
+            && self.title.len() <= MAX_TITLE_BYTES
+            && self.link.len() <= MAX_LINK_BYTES
+            && self
+                .pub_date
+                .as_ref()
+                .is_none_or(|date| date.len() <= MAX_DATE_BYTES)
+            && reqwest::Url::parse(&self.link)
+                .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
+    }
 }
 
 fn serialize_arc_items<S>(
@@ -35,7 +52,7 @@ where
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq)]
 pub(crate) struct FeedResponse {
     #[serde(serialize_with = "serialize_arc_items")]
     pub(crate) items: Option<Arc<Vec<NewsItem>>>,
@@ -220,21 +237,16 @@ pub(crate) fn parse_rss_items(xml: &str) -> Result<Vec<NewsItem>, String> {
         let Ok(url) = reqwest::Url::parse(&link_text) else {
             continue;
         };
-        if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
-            continue;
-        }
-        let normalized = url.to_string();
-        if !seen.insert(normalized.clone()) {
-            continue;
-        }
-        let pub_date = extract_tag_inner(block, "pubDate")
-            .map(extract_element_text)
-            .filter(|text| !text.is_empty());
-        items.push(NewsItem {
+        let item = NewsItem {
             title,
-            link: normalized,
-            pub_date,
-        });
+            link: url.to_string(),
+            pub_date: extract_tag_inner(block, "pubDate")
+                .map(extract_element_text)
+                .filter(|text| !text.is_empty() && text.len() <= MAX_DATE_BYTES),
+        };
+        if item.valid() && seen.insert(item.link.clone()) {
+            items.push(item);
+        }
     }
 
     if items.is_empty() {
@@ -565,5 +577,69 @@ mod tests {
         let (_, headers, Json(body)) = news_response(&app.state, std::future::pending()).await;
         assert!(body.stale && !body.refreshing);
         assert!(headers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lease_failure_keeps_news_stale_without_fetching() {
+        let app = crate::test_support::TestApp::new().await;
+        app.rqlite.set_quorum_lost(true);
+        let _ = news_response(&app.state, async { panic!("fetch without lease") }).await;
+        settled(&app.state).await;
+        let (_, _, Json(body)) =
+            news_response(&app.state, async { panic!("bypassed backoff") }).await;
+        assert!(body.stale && !body.refreshing);
+        app.rqlite.set_quorum_lost(false);
+        app.clock.advance(NEWS_REFRESH_INTERVAL);
+        let _ = news_response(&app.state, async { Ok(sample_items("Recovered")) }).await;
+        settled(&app.state).await;
+        assert!(!cached_news_snapshot(&app.state).unwrap().stale);
+    }
+
+    #[tokio::test]
+    async fn restored_news_keeps_its_original_age_and_revalidates_invalid_times() {
+        use crate::test_support::{TEST_NOW, TestApp};
+        for age in [299_i64, 300, 3600, -60, TEST_NOW] {
+            let mut app = TestApp::new().await;
+            app.state
+                .rqlite
+                .store_news(&sample_items("Stored"), TEST_NOW - age, false)
+                .await
+                .unwrap();
+            app.restart().await;
+            assert_eq!(cached_news_snapshot(&app.state).unwrap().stale, age != 299);
+            app.clock.advance(Duration::from_secs(1));
+            let (_, _, Json(body)) =
+                news_response(&app.state, async { Ok(sample_items("Fresh")) }).await;
+            assert!(body.stale && body.refreshing);
+            assert_eq!(body.items.unwrap()[0].title, "Stored");
+            settled(&app.state).await;
+            assert_eq!(
+                cached_news_snapshot(&app.state).unwrap().items.unwrap()[0].title,
+                "Fresh"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_sync_respects_age_and_newer_checks_of_identical_news() {
+        use crate::test_support::{TEST_NOW, TestApp};
+        let app = TestApp::new().await;
+        for (age, stale) in [(3600, true), (100, false)] {
+            app.state
+                .rqlite
+                .store_news(&sample_items("Same"), TEST_NOW - age, false)
+                .await
+                .unwrap();
+            let mut rx = app.state.subscribe_state();
+            rx.borrow_and_update();
+            app.state.trigger_cluster_sync();
+            tokio::time::timeout(Duration::from_secs(2), rx.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(cached_news_snapshot(&app.state).unwrap().stale, stale);
+        }
+        app.clock.advance(Duration::from_secs(200));
+        assert!(cached_news_snapshot(&app.state).unwrap().stale);
     }
 }

@@ -20,8 +20,8 @@ use tracing::warn;
 
 use crate::{
     news::{
-        NEWS_REFRESH_INTERVAL, cached_news_snapshot, project_published_news, trigger_news_refresh,
-        trigger_or_read_news,
+        FeedResponse, NEWS_REFRESH_INTERVAL, cached_news_snapshot, project_published_news,
+        trigger_news_refresh,
     },
     presence::{
         PresenceError, PresencePayload, PresenceResponse, StreamPresenceGuard, active_viewer_count,
@@ -106,25 +106,18 @@ async fn btc_prices(State(state): State<AppState>) -> impl IntoResponse {
     (status, Json(price))
 }
 
-#[derive(Clone, PartialEq)]
-struct PricePushState {
-    price_state: Option<std::sync::Arc<crate::rqlite::StoredPriceState>>,
-    price_refreshing: bool,
-    last_refresh_succeeded: bool,
-    last_refresh_errors: Vec<String>,
-    active_viewers: usize,
+fn price_changed(previous: &PublishedState, next: &PublishedState) -> bool {
+    previous.price_state != next.price_state
+        || previous.price_refreshing != next.price_refreshing
+        || previous.last_refresh_succeeded != next.last_refresh_succeeded
+        || previous.last_refresh_errors != next.last_refresh_errors
 }
 
-impl PricePushState {
-    fn capture(published: &PublishedState, active_viewers: usize) -> Self {
-        Self {
-            price_state: published.price_state.clone(),
-            price_refreshing: published.price_refreshing,
-            last_refresh_succeeded: published.last_refresh_succeeded,
-            last_refresh_errors: published.last_refresh_errors.clone(),
-            active_viewers,
-        }
-    }
+fn news_event(published: &PublishedState, news: &FeedResponse) -> Event {
+    // A feed may expire between two subscriptions to an unchanged snapshot.
+    let json = published.news_json[usize::from(news.stale)]
+        .get_or_init(|| serde_json::to_string(news).expect("serializable feed"));
+    Event::default().event("news").data(json)
 }
 
 async fn sse_events(State(state): State<AppState>) -> Response {
@@ -142,7 +135,7 @@ async fn sse_events(State(state): State<AppState>) -> Response {
             tracing::debug!(active_viewers, "SSE viewer capacity reached");
             return (
                 StatusCode::TOO_MANY_REQUESTS,
-                [("retry-after", "15")],
+                [("retry-after", "15"), ("connection", "close")],
                 Json(serde_json::json!({
                     "active_viewers": active_viewers,
                     "error": "Viewer capacity reached; retry later."
@@ -156,26 +149,21 @@ async fn sse_events(State(state): State<AppState>) -> Response {
     };
 
     let mut state_rx = state.subscribe_state();
-    let mut presence_rx = state.presence.subscribe();
     let mut shutdown_rx = state.subscribe_shutdown();
 
-    let (_, initial_price) = cached_prices(&state).await;
-    let initial_news = trigger_or_read_news(&state).await;
-    let initial_published = state_rx.borrow_and_update().clone();
-    let _ = *presence_rx.borrow_and_update();
-
-    let mut last_price_state =
-        PricePushState::capture(&initial_published, initial_price.active_viewers);
-    let initial_price_json =
-        serde_json::to_string(&initial_price).unwrap_or_else(|_| "{}".to_string());
-    let mut last_news_json =
-        serde_json::to_string(&initial_news).unwrap_or_else(|_| "{}".to_string());
-
+    trigger_viewer_refresh(&state).await;
+    trigger_news_refresh(&state).await;
+    // Capture after both triggers so a concurrent publication cannot be missed.
+    let mut previous = state_rx.borrow_and_update().clone();
+    let mut last_viewers = active_viewer_count(&state);
+    let price = project_published_price(&state, &previous, last_viewers);
+    let mut last_news = project_published_news(&state, &previous);
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(16);
-    let _ = tx.try_send(Ok(Event::default().event("price").data(initial_price_json)));
     let _ = tx.try_send(Ok(Event::default()
-        .event("news")
-        .data(last_news_json.clone())));
+        .event("price")
+        .json_data(price)
+        .expect("serializable price")));
+    let _ = tx.try_send(Ok(news_event(&previous, &last_news)));
 
     let task_state = state.clone();
     tokio::spawn(async move {
@@ -200,15 +188,19 @@ async fn sse_events(State(state): State<AppState>) -> Response {
                     }
                     should_check_state = true;
                 }
-                res = presence_rx.changed() => {
-                    if res.is_err() {
-                        break;
-                    }
-                    should_check_state = true;
-                }
-                _ = cadence_tick.tick(), if !task_state.config.background_refresh => {
+                _ = cadence_tick.tick() => {
                     if task_state.is_stopping() {
                         break;
+                    }
+                    let count = active_viewer_count(&task_state);
+                    if count != last_viewers {
+                        last_viewers = count;
+                        if tx.send(Ok(Event::default().event("viewers").data(count.to_string()))).await.is_err() {
+                            break;
+                        }
+                    }
+                    if task_state.config.background_refresh {
+                        continue;
                     }
                     trigger_viewer_refresh(&task_state).await;
                     let published = task_state.published_state();
@@ -228,35 +220,36 @@ async fn sse_events(State(state): State<AppState>) -> Response {
             }
 
             if should_check_state {
-                let published = state_rx.borrow().clone();
-                let viewers = active_viewer_count(&task_state);
-                let next_price_state = PricePushState::capture(&published, viewers);
-                if next_price_state != last_price_state {
-                    let price = project_published_price(&task_state, &published, viewers);
-                    if let Ok(json) = serde_json::to_string(&price) {
-                        last_price_state = next_price_state;
-                        if tx
-                            .send(Ok(Event::default().event("price").data(json)))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }
-                let news = project_published_news(&task_state, &published);
-                if let Ok(news_json) = serde_json::to_string(&news)
-                    && news_json != last_news_json
-                {
-                    last_news_json = news_json.clone();
+                let published = state_rx.borrow_and_update().clone();
+                if price_changed(&previous, &published) {
+                    let (viewers, json) = published.price_json.get_or_init(|| {
+                        let price = project_published_price(
+                            &task_state,
+                            &published,
+                            active_viewer_count(&task_state),
+                        );
+                        (
+                            price.active_viewers,
+                            serde_json::to_string(&price).expect("serializable price"),
+                        )
+                    });
+                    last_viewers = *viewers;
                     if tx
-                        .send(Ok(Event::default().event("news").data(news_json)))
+                        .send(Ok(Event::default().event("price").data(json)))
                         .await
                         .is_err()
                     {
                         break;
                     }
                 }
+                let news = project_published_news(&task_state, &published);
+                if news != last_news {
+                    if tx.send(Ok(news_event(&published, &news))).await.is_err() {
+                        break;
+                    }
+                    last_news = news;
+                }
+                previous = published;
             }
         }
     });

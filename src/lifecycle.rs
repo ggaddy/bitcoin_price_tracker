@@ -145,7 +145,7 @@ pub(crate) async fn serve_tracker_until(
         ..Default::default()
     };
     let (bg_stop_tx, mut bg_stop_rx) = watch::channel(false);
-    let bg_task = state.config.background_refresh.then(|| {
+    let bg_task = {
         let state = state.clone();
         tokio::spawn(async move {
             // Check refresh eligibility every second instead of matching the 10-second
@@ -166,7 +166,7 @@ pub(crate) async fn serve_tracker_until(
                         }
                         state.trigger_cluster_sync();
                     }
-                    _ = refresh_ticker.tick() => {
+                    _ = refresh_ticker.tick(), if state.config.background_refresh => {
                         if state.is_stopping() {
                             break;
                         }
@@ -182,7 +182,7 @@ pub(crate) async fn serve_tracker_until(
                 }
             }
         })
-    });
+    };
     let deadline = OnceLock::new();
     let stop = async {
         shutdown.await;
@@ -198,9 +198,7 @@ pub(crate) async fn serve_tracker_until(
         limits,
     )
     .await?;
-    if let Some(task) = bg_task {
-        let _ = task.await;
-    }
+    let _ = bg_task.await;
     // Background price work owns the refresh reservation through its rqlite commit.
     // Drain it within the same shutdown budget, not an additional grace period.
     if let Some(deadline) = deadline.get() {

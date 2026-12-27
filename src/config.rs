@@ -58,21 +58,35 @@ impl Default for UpstreamEndpoints {
 }
 
 pub(crate) fn validate_rqlite_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    let rest = trimmed
+    let invalid =
+        || "RQLITE_URL must be an HTTP(S) origin with a host and optional port only".to_string();
+    let trimmed = raw.trim();
+    let authority = trimmed
         .strip_prefix("http://")
         .or_else(|| trimmed.strip_prefix("https://"))
-        .ok_or_else(|| {
-            "RQLITE_URL must start with http:// or https://, for example http://127.0.0.1:4001"
-                .to_string()
-        })?;
-    if rest.is_empty() || rest.starts_with('/') || rest.chars().any(char::is_whitespace) {
-        return Err(
-            "RQLITE_URL must include a valid host and optional port, for example http://127.0.0.1:4001"
-                .to_string(),
-        );
+        .ok_or_else(invalid)?
+        .trim_end_matches('/');
+    // Also disallow empty userinfo and paths that the URL parser would normalize away.
+    if authority.is_empty()
+        || authority.contains(['@', '/', '\\', '?', '#'])
+        || authority.ends_with(':')
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(invalid());
     }
-    Ok(trimmed.to_string())
+    let url = reqwest::Url::parse(trimmed).map_err(|_| invalid())?;
+    if url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.port() == Some(0)
+    {
+        return Err(invalid());
+    }
+    Ok(url.origin().ascii_serialization())
 }
 
 fn default_instance_id() -> String {
@@ -113,6 +127,11 @@ impl Default for RuntimeConfig {
 }
 
 impl RuntimeConfig {
+    // Keep at least one in sixteen origin sockets available for short requests.
+    pub(crate) fn max_streams(&self) -> usize {
+        self.max_connections - self.max_connections.div_ceil(16)
+    }
+
     pub(crate) fn from_env() -> Result<Self, String> {
         Self::parse(|key| std::env::var(key).ok())
     }
@@ -215,6 +234,15 @@ mod runtime_tests {
             "ftp://localhost:4001",
             "http://",
             "http://bad host:4001",
+            "http://user:pass@example.invalid",
+            "https://@example.invalid",
+            "https://example.invalid?token=foo",
+            "https://example.invalid#fragment",
+            "https://example.invalid/path/..",
+            "http://example.invalid:99999",
+            "http://example.invalid:0",
+            "http://example.invalid:bad",
+            "http:///example.invalid",
         ] {
             assert!(
                 RuntimeConfig::parse(|key| (key == "RQLITE_URL").then(|| bad_url.into())).is_err()

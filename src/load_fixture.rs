@@ -40,6 +40,11 @@ async fn serve() {
     let config = RuntimeConfig {
         rqlite_url: mock_rqlite.url(),
         background_refresh: std::env::var("BTC_LOAD_BACKGROUND_REFRESH").as_deref() == Ok("1"),
+        max_connections: if std::env::var("BTC_LOAD_EXTRA_SLOTS").as_deref() == Ok("1") {
+            576
+        } else {
+            RuntimeConfig::default().max_connections
+        },
         ..RuntimeConfig::default()
     };
     let state = AppState::with_dependencies(client, rqlite, endpoints, Arc::new(SystemClock))
@@ -52,6 +57,7 @@ async fn serve() {
         "requests_per_second": config.requests_per_second,
         "request_concurrency": config.concurrency,
         "max_connections": config.max_connections,
+        "max_streams": config.max_streams(),
     });
     std::fs::write(directory.join("ready.json"), ready.to_string()).unwrap();
     serve_tracker_until(listener, state, shutdown_signal())

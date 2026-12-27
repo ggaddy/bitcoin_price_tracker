@@ -153,7 +153,7 @@ fn main() -> ExitCode {
             .map_err(|error| format!("failed to bind {}: {error}", config.bind_address))?;
         tracing::info!(
             address = %config.bind_address,
-            rqlite_url = %config.rqlite_url,
+            max_streams = config.max_streams(),
             instance_id = %config.instance_id,
             max_viewers = config.max_viewers,
             "server listening"

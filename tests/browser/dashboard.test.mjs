@@ -174,6 +174,7 @@ async function setup(t, options = {}) {
     presenceRequests: () => presenceRequests,
     pushPrice: data => { for (const res of openStreams) res.write(sseFrame('price', data)); },
     pushNews: data => { for (const res of openStreams) res.write(sseFrame('news', data)); },
+    pushViewers: count => { for (const res of openStreams) res.write(sseFrame('viewers', count)); },
     pushPing: () => { for (const res of openStreams) res.write(sseFrame('ping', '1')); },
     dropStreams: () => { for (const res of [...openStreams]) res.end(); },
     waitForNoActiveStreams: async () => {
@@ -194,6 +195,21 @@ async function text(page, id, expected) {
 async function tick(page, ms) {
   await page.clock.runFor(ms);
 }
+
+test('viewer events only update the count and preserve quote ages', async t => {
+  const app = await setup(t);
+  await text(app.page, 'status', 'LIVE');
+  await tick(app.page, 5000);
+  const card = await app.page.locator('#sources article').first().elementHandle();
+  app.pushViewers(123);
+  await app.page.waitForFunction(() => document.querySelector('#viewers').textContent === '123', null, { polling: 20 });
+  assert.ok(await card.evaluate(el => el.isConnected));
+  app.pushViewers(-1);
+  await tick(app.page, 2000);
+  assert.equal(await app.page.locator('#viewers').textContent(), '123');
+  assert.ok(parseInt(await app.page.locator('.source-detail').first().textContent(), 10) >= 6);
+  assert.equal(app.streams(), 1);
+});
 
 test('SSE stream delivers live prices and headlines over one persistent connection without polling', async t => {
   const app = await setup(t, {

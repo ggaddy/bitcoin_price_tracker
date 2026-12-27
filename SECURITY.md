@@ -95,15 +95,19 @@ document the exposure analysis and removal tracking issue here and in
   disabled, 2s connect / 5s total timeout (12s for RSS), 64 KiB cap for price
   responses, and 2 MiB cap for RSS feeds. `rqlite` persistence uses a dedicated
   client against validated `RQLITE_URL` (`http://` or `https://`, redirects
-  disabled, 1s connect / 3s total timeout) with fixed parameterized SQL batches
-  in [src/rqlite.rs](src/rqlite.rs).
+  disabled, 2s connect / 4s total timeout) with fixed parameterized SQL batches
+  in [src/rqlite.rs](src/rqlite.rs). The origin must contain only a host and
+  optional port. Logs omit the configured URL and strip URLs from transport
+  errors. The client rejects HTTP failures before reading bodies and enforces
+  cumulative byte limits of 256 KiB per batch or 2 MiB for news reads.
 - **Origin admission & HTTP/1 bounds:** Connection admission happens before HTTP
   parsing (`MAX_CONNECTIONS`, default `512` remote slots plus up to `4` separate
   loopback slots for health/readiness probes and `128` bounded `503` overflow
   shedding slots), with HTTP/1.1 keep-alive, 15s header/idle read timeout, 64
   max headers, 16 KiB read buffer, 25s per-request handler lifetime, and a
   1,024-byte request body limit ([src/lifecycle.rs](src/lifecycle.rs),
-  [src/handlers.rs](src/handlers.rs)). See
+  [src/handlers.rs](src/handlers.rs)). SSE streams can hold up to 480 of
+  the 512 default remote connections. See
   [docs/operations.md](docs/operations.md#configuration-and-limits).
 - **Browser security headers:** Responses send strict CSP (`default-src 'none'`,
   same-origin scripts/styles/fonts/connections, no inline scripts,

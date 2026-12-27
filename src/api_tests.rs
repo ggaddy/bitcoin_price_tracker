@@ -503,7 +503,7 @@ async fn rate_limited_provider_does_not_block_healthy_rotation_or_lose_retry_on_
     let app = TestApp::new().await;
     app.presence(true).await;
     app.refresh_and_price().await;
-    app.rqlite.set_fail_writes(Some("test write failure"));
+    app.rqlite.set_fail_data_writes(Some("test write failure"));
     let mut response = FixtureResponse::json(json!({}));
     response.status = StatusCode::TOO_MANY_REQUESTS;
     response
@@ -523,7 +523,7 @@ async fn rate_limited_provider_does_not_block_healthy_rotation_or_lose_retry_on_
             .contains("Failed to store")
     );
     assert_eq!(app.upstreams.request_counts(), [2; 4]);
-    app.rqlite.set_fail_writes(None);
+    app.rqlite.set_fail_data_writes(None);
     for _ in 0..4 {
         app.clock.advance(Duration::from_secs(10));
         app.presence(true).await;
@@ -898,7 +898,7 @@ async fn partial_refresh_write_failure_preserves_quotes_and_both_error_types() {
     app.presence(true).await;
     let (_, original) = app.refresh_and_price().await;
     app.rqlite
-        .set_fail_writes(Some("private error at /private/fixture.db"));
+        .set_fail_data_writes(Some("private error at /private/fixture.db"));
     app.upstreams
         .provider(UpstreamSource::CoinGecko)
         .set_response(FixtureResponse::json(json!({})));
@@ -943,7 +943,7 @@ async fn partial_refresh_write_failure_preserves_quotes_and_both_error_types() {
     );
     assert_eq!(app.upstreams.request_counts(), [2; 4]);
 
-    app.rqlite.set_fail_writes(None);
+    app.rqlite.set_fail_data_writes(None);
     app.upstreams
         .provider(UpstreamSource::CoinGecko)
         .set_response(FixtureResponse::json(json!({"bitcoin": {"usd": 120000}})));
@@ -1225,7 +1225,7 @@ async fn storage_failure_warnings_hide_internal_details() {
     app.presence(true).await;
     assert_eq!(app.refresh_and_price().await.0, StatusCode::OK);
     app.rqlite
-        .set_fail_writes(Some("private error at /private/fixture.db"));
+        .set_fail_data_writes(Some("private error at /private/fixture.db"));
     app.clock.advance(Duration::from_secs(10));
     let (status, data) = app.refresh_and_price().await;
     assert_eq!(status, StatusCode::OK);
@@ -1890,4 +1890,92 @@ async fn leased_out_replica_recovers_promptly_at_lease_expiry_without_skipping_s
     let (_, after_lease) = app.refresh_and_price().await;
     assert_eq!(after_lease["refresh_succeeded"], true);
     assert_eq!(app.upstreams.request_counts(), [2, 1, 1, 1]);
+}
+
+#[tokio::test]
+async fn quorum_loss_skips_upstream_work_and_recovers_once_across_replicas() {
+    use crate::refresh::trigger_background_refresh;
+    let app = TestApp::new().await;
+    let peer = crate::state::AppState::with_dependencies(
+        app.state.client.clone(),
+        app.state.rqlite.clone(),
+        app.upstreams.endpoints(),
+        app.clock.clone(),
+    )
+    .with_config(crate::config::RuntimeConfig {
+        instance_id: "test-pod-b".into(),
+        ..Default::default()
+    });
+    trigger_background_refresh(&app.state).await;
+    app.wait_for_refresh().await;
+    peer.warm_price_cache().await.unwrap();
+    let before = app.upstreams.request_counts();
+    app.clock.advance(Duration::from_secs(10));
+    app.rqlite.set_quorum_lost(true);
+    for pod in [&app.state, &peer] {
+        trigger_background_refresh(pod).await;
+        pod.drain_until(tokio::time::Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap();
+        let (_, price) = crate::refresh::cached_prices(pod).await;
+        assert!(!price.refresh_succeeded);
+        assert_eq!(price.average_price, Some(100150.0));
+        assert!(
+            price
+                .warnings
+                .iter()
+                .any(|s| s.contains("coordination unavailable"))
+        );
+    }
+    assert_eq!(app.upstreams.request_counts(), before);
+    app.rqlite.set_quorum_lost(false);
+    trigger_background_refresh(&app.state).await;
+    app.wait_for_refresh().await;
+    assert_eq!(app.upstreams.request_counts(), before);
+    app.clock.advance(Duration::from_secs(10));
+    for pod in [&app.state, &peer] {
+        trigger_background_refresh(pod).await;
+        pod.drain_until(tokio::time::Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap();
+    }
+    assert_eq!(app.upstreams.request_counts(), [2, 1, 1, 1]);
+}
+
+#[tokio::test]
+async fn viewer_churn_is_coalesced_until_the_next_cluster_tick() {
+    let app = TestApp::new().await;
+    let mut guards = Vec::new();
+    for _ in 0..250 {
+        guards.push(crate::presence::admit_stream(&app.state).unwrap());
+    }
+    guards.truncate(125);
+    app.presence(true).await;
+    assert_eq!(app.rqlite.snapshot_data().presence_upserts, 0);
+    for (expected_writes, count) in [(1, 126), (2, 1)] {
+        app.clock.advance(Duration::from_secs(2));
+        app.state.trigger_cluster_sync();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let stored = app.rqlite.snapshot_data();
+                if stored.presence_upserts >= expected_writes {
+                    assert_eq!(stored.presence_upserts, expected_writes);
+                    assert_eq!(stored.pod_presence["test-pod-a"].0, count);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // Let async snapshot reads complete before the next simulated tick.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while app.state.published_state().price_state.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        guards.clear();
+    }
 }

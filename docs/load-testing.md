@@ -1,7 +1,37 @@
 # Local origin load testing
 
+## Dashboard streaming workload
+
+Run the Linux loopback benchmark with the pinned Rust toolchain and Python 3.11+.
+
+```bash
+mkdir -p target
+python3 scripts/load_sse.py > target/stream-results.jsonl
+```
+
+Each line reports a fresh, warmed release fixture with mock providers and
+`MockRqlite`. The script ramps persistent SSE streams, keeps them open,
+and opens two independent price and two loopback health requests per second
+during the hold. The initial sample includes the ramp and a 150 ms allowance
+for the last admission. Final counts are cumulative. Byte totals include HTTP
+chunk framing. CPU includes the mock database. Latency measures time to the
+first body bytes of accepted streams and successful price checks separately.
+
+The first five cases use defaults. Check for 429 responses beyond 480 streams
+and successful price checks in the reserved capacity. The last three cases use
+576 sockets in the fixture only, allowing comparisons at 500 and 512 admitted
+streams. Each connection attempts admission once. The script checks admission counts,
+initial data, stream continuity, probe success and the presence write budget.
+Browser retries, gateway
+routing, TLS, actual Raft latency and pod quotas are outside this measurement.
+
+## Legacy polling workload
+
+Polling results below measure short API calls. Use the streaming workload
+above to size the current dashboard.
+
 `scripts/load_test.py` measures this application's HTTP origin with disposable
-local processes, mock providers, and temporary SQLite data. It has no target URL
+local processes, mock providers, and temporary mock rqlite data. It has no target URL
 option and cannot be pointed at production. It does not contact public price or
 news providers. No container engine or third-party Python packages are required.
 
@@ -18,8 +48,8 @@ The first command runs seven cases, taking approximately fourteen minutes:
 healthy providers at 100, 500, 1,000, and 1,250 viewers, followed by a simultaneous
 1,000-viewer admission burst, provider contention, and stalled RSS. Each case has
 a fresh app process and database, a 20-second linear ramp (zero for a burst), ten
-seconds to settle, and 90 seconds of steady measurement. Every case uses runtime
-defaults. No capacity settings are changed by the harness. The second command
+seconds to settle, and 90 seconds of steady measurement. Capacity settings use runtime defaults. This legacy harness disables
+background provider refresh to exercise viewer-driven refresh. The second command
 also measures a burst before the database contains any quotes.
 
 For a short harness smoke check (not capacity or cooldown evidence):
@@ -32,7 +62,7 @@ python3 scripts/load_test.py --viewers 8 --contention-viewers 8 \
 
 The fixture is an ignored Rust test compiled with `cargo test --locked --release
 --no-run`. It runs the real router, connection lifecycle, admission, refresh
-coordinator, SQLite storage, and news handler with the system clock. Cleartext
+coordinator, mock rqlite storage, and news handler with the system clock. Cleartext
 and mocked endpoints are injected only into this test process; production keeps
 its HTTPS-only client and public endpoints. RSS now uses the same internal
 endpoint dependency injection as the four price providers. The fixture is absent
