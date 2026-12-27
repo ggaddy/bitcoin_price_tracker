@@ -40,7 +40,9 @@ Open `http://localhost:3000` in a visible browser tab.
   (closed immediately when hidden; reconnected with `1s–5s` jitter on error,
   falling back to `GET /api/price` + `GET /api/news` only if `EventSource` is
   unavailable). An RAII `StreamPresenceGuard` on the open SSE stream tracks
-  active viewers without `POST /api/presence` heartbeat timers. Price and RSS
+  active viewers without `POST /api/presence` heartbeat timers. At defaults,
+  each pod admits up to 480 streams and reserves 32 sockets for short requests.
+  Each pod writes its aggregate count on a two-second timer. Price and RSS
   updates stream directly from immutable `Arc<PublishedState>` snapshots over
   `tokio::sync::watch` (`15s` `event: ping` frames, `0` database/upstream lock
   contention on reads); one background refresh runs at a time (coordinated
@@ -75,7 +77,8 @@ curl http://localhost:3000/api/news
 
 `GET /api/events` admits a live SSE viewer (released automatically when the
 stream closes) and immediately emits `event: price` and `event: news` frames
-followed by live updates and `15s` `event: ping` heartbeats; `GET /api/price`,
+followed by live updates, separate `event: viewers` count changes and `15s`
+`event: ping` heartbeats. `GET /api/price`,
 `GET /api/news`, and `POST /api/presence` remain available for SSR, CLI probes,
 and non-SSE fallback. See [docs/source-contract.md](docs/source-contract.md) for
 the full wire contract.

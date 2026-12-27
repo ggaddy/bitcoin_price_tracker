@@ -1139,3 +1139,62 @@ async fn sse_events_streams_initial_and_live_updates_with_raii_presence_and_clea
         .expect("graceful shutdown closed open SSE stream without waiting for 5s deadline");
     assert!(shutdown_res.unwrap().is_ok());
 }
+
+#[tokio::test]
+async fn stream_limit_preserves_http_capacity_and_churn_only_pushes_viewers() {
+    let mut app = TestApp::new().await;
+    app.configure(RuntimeConfig {
+        max_connections: 3,
+        ..Default::default()
+    });
+    assert_eq!(RuntimeConfig::default().max_streams(), 480);
+    app.presence(true).await;
+    app.refresh_and_price().await;
+    app.presence(false).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(serve_until(
+        listener,
+        crate::handlers::router(app.state.clone()),
+        async {
+            stopped.await.unwrap();
+        },
+        Duration::from_secs(2),
+        crate::lifecycle::ConnectionLimits {
+            max_connections: 3,
+            ..Default::default()
+        },
+    ));
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let stream_url = format!("http://{address}/api/events");
+    let mut first = client.get(&stream_url).send().await.unwrap();
+    let second = client.get(&stream_url).send().await.unwrap();
+    assert_eq!(second.status(), StatusCode::OK);
+    let refused = client.get(&stream_url).send().await.unwrap();
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(refused.headers()["retry-after"], "15");
+    drop(refused);
+    assert_eq!(
+        client
+            .get(format!("http://{address}/api/price"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let mut data = String::new();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !data.contains("event: viewers\ndata: 2") {
+            let chunk = first.chunk().await.unwrap().unwrap();
+            data.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(data.matches("event: price").count(), 1, "{data}");
+    drop((first, second, client));
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}

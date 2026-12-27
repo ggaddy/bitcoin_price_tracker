@@ -9,7 +9,7 @@ use crate::{
         ErrorCategory, LastAttempt, ProviderHealth, QuoteKind, SourceError, StoredQuote,
         is_valid_price,
     },
-    news::NewsItem,
+    news::{MAX_HEADLINES, NewsItem},
     pricing::UpstreamSource,
 };
 
@@ -246,6 +246,36 @@ pub(crate) const SQL_UPSERT_POD_PRESENCE: &str =
         lease_until_unix = excluded.lease_until_unix";
 pub(crate) const SQL_SUM_OTHER_POD_PRESENCE: &str = "SELECT COALESCE(SUM(active_viewers), 0) AS total_viewers FROM pod_presence WHERE pod_id != ?1 AND lease_until_unix > ?2";
 
+const BATCH_RESPONSE_LIMIT: usize = 256 * 1024;
+// 30 bounded headlines, including escaping in both items_json and its outer envelope.
+const NEWS_RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
+
+async fn bounded_body(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("rqlite HTTP {status}"));
+    }
+    let oversized = || "rqlite response exceeded size limit".to_string();
+    if response
+        .content_length()
+        .is_some_and(|len| len > limit as u64)
+    {
+        return Err(oversized());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("rqlite response read error: {}", error.without_url()))?
+    {
+        if chunk.len() > limit - bytes.len() {
+            return Err(oversized());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 impl RqliteStore {
     pub(crate) fn new(client: Client, base_url: impl Into<String>) -> Self {
         let normalized = base_url.into().trim_end_matches('/').to_string();
@@ -260,6 +290,16 @@ impl RqliteStore {
         query_params: &str,
         statements: Vec<Vec<Value>>,
     ) -> Result<Vec<StatementResult>, String> {
+        self.request_bounded(query_params, statements, BATCH_RESPONSE_LIMIT)
+            .await
+    }
+
+    async fn request_bounded(
+        &self,
+        query_params: &str,
+        statements: Vec<Vec<Value>>,
+        limit: usize,
+    ) -> Result<Vec<StatementResult>, String> {
         let url = format!("{}/db/request?{query_params}", self.base_url);
         let response = self
             .client
@@ -267,15 +307,8 @@ impl RqliteStore {
             .json(&statements)
             .send()
             .await
-            .map_err(|error| format!("rqlite transport error: {error}"))?;
-        let status = response.status();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|error| format!("rqlite response read error: {error}"))?;
-        if !status.is_success() {
-            return Err(format!("rqlite HTTP {status}"));
-        }
+            .map_err(|error| format!("rqlite transport error: {}", error.without_url()))?;
+        let bytes = bounded_body(response, limit).await?;
         let envelope: RqliteEnvelope = serde_json::from_slice(&bytes)
             .map_err(|error| format!("invalid rqlite JSON envelope: {error}"))?;
         if let Some(error) = envelope.error {
@@ -479,9 +512,10 @@ impl RqliteStore {
 
     pub(crate) async fn load_news(&self) -> Result<Option<StoredNewsRecord>, String> {
         let results = self
-            .request_batch(
+            .request_bounded(
                 "level=weak&associative",
                 vec![vec![json!(SQL_SELECT_NEWS_CACHE)]],
+                NEWS_RESPONSE_LIMIT,
             )
             .await?;
         let Some(row) = decode_rows::<NewsRow>(&results[0])?.into_iter().next() else {
@@ -489,6 +523,9 @@ impl RqliteStore {
         };
         let items: Vec<NewsItem> = serde_json::from_str(&row.items_json)
             .map_err(|error| format!("invalid stored news_cache JSON: {error}"))?;
+        if items.len() > MAX_HEADLINES || !items.iter().all(NewsItem::valid) {
+            return Err("invalid stored news items".into());
+        }
         Ok(Some(StoredNewsRecord {
             items,
             checked_at_unix: row.checked_at_unix,
@@ -502,6 +539,9 @@ impl RqliteStore {
         checked_at_unix: i64,
         stale: bool,
     ) -> Result<(), String> {
+        if items.len() > MAX_HEADLINES || !items.iter().all(NewsItem::valid) {
+            return Err("invalid news items".into());
+        }
         let items_json = serde_json::to_string(items).map_err(|error| error.to_string())?;
         self.request_batch(
             "transaction&associative",
@@ -775,4 +815,80 @@ fn decode_health_row(row: HealthRow) -> Result<ProviderHealth, String> {
         source: row.source,
         last_attempt,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, body::Body, routing::get};
+
+    #[tokio::test]
+    async fn bounded_database_reads_check_status_length_and_streamed_bytes() {
+        let app = Router::new()
+            .route(
+                "/chunked",
+                get(|| async {
+                    Body::from_stream(tokio_stream::iter([
+                        Ok::<_, std::io::Error>("abcd"),
+                        Ok("efgh"),
+                    ]))
+                }),
+            )
+            .route("/fixed", get(|| async { "abcdefgh" }))
+            .route(
+                "/error",
+                get(|| async { (axum::http::StatusCode::SERVICE_UNAVAILABLE, "abcdefgh") }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = crate::config::rqlite_client_builder().build().unwrap();
+        for path in ["fixed", "chunked", "error"] {
+            let url = format!("http://{address}/{path}");
+            let response = client.get(&url).send().await.unwrap();
+            if path == "chunked" {
+                assert_eq!(response.content_length(), None);
+            }
+            let error = bounded_body(response, 7).await.unwrap_err();
+            if path == "error" {
+                assert!(error.contains("503"));
+            } else {
+                assert!(error.contains("size limit"));
+                let response = client.get(&url).send().await.unwrap();
+                assert_eq!(bounded_body(response, 8).await.unwrap(), b"abcdefgh");
+            }
+        }
+        server.abort();
+        let _ = server.await;
+        let failure = RqliteStore::new(client, format!("http://{address}"))
+            .check_ready()
+            .await
+            .unwrap_err();
+        assert!(!failure.contains("http://") && !failure.contains(&address.to_string()));
+    }
+
+    #[tokio::test]
+    async fn largest_escaped_news_round_trips_and_oversize_fields_are_rejected() {
+        let app = crate::test_support::TestApp::new().await;
+        let mut items = vec![
+            NewsItem {
+                title: "\u{1}".repeat(2048),
+                link: format!(
+                    "https://news.bitcoin.com/{}",
+                    "a".repeat(4096 - "https://news.bitcoin.com/".len())
+                ),
+                pub_date: Some("\u{1}".repeat(128)),
+            };
+            MAX_HEADLINES
+        ];
+        let db = &app.state.rqlite;
+        db.store_news(&items, 100, false).await.unwrap();
+        assert_eq!(db.load_news().await.unwrap().unwrap().items, items);
+        items[0].title.push('x');
+        assert!(db.store_news(&items, 100, false).await.is_err());
+        app.rqlite.mutate_data(|data| {
+            data.news_cache = Some((serde_json::to_string(&items).unwrap(), 100, 0))
+        });
+        assert!(db.load_news().await.is_err());
+    }
 }

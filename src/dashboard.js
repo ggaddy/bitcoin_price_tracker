@@ -284,6 +284,14 @@
       if (!running || document.hidden || owner !== generation || stream !== es) return;
       armWatchdog();
     });
+    es.addEventListener("viewers", event => {
+      if (!running || document.hidden || owner !== generation || stream !== es) return;
+      const count = Number(event.data);
+      if (!Number.isSafeInteger(count) || count < 0 || !event.data.trim()) return;
+      armWatchdog();
+      if (lastData) lastData.active_viewers = count;
+      el.viewers.textContent = String(count);
+    });
     es.addEventListener("price", event => {
       if (!running || document.hidden || owner !== generation || stream !== es) return;
       armWatchdog();

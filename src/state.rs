@@ -2,10 +2,10 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use reqwest::Client;
@@ -45,9 +45,13 @@ pub(crate) struct PublishedState {
     pub(crate) last_refresh_errors: Vec<String>,
     pub(crate) news: PublishedNews,
     pub(crate) other_pods_viewers: usize,
+    // Lazily share serialized SSE data between subscribers to this publication.
+    pub(crate) price_json: OnceLock<(usize, String)>,
+    pub(crate) news_json: [OnceLock<String>; 2],
 }
 
 pub(crate) enum PriceRefreshResult {
+    LeaseFailed,
     LeasedOut {
         lease_until_unix: i64,
         remote_state: Result<StoredPriceState, String>,
@@ -85,8 +89,8 @@ pub(crate) enum ActorCommand {
         leased_out: Option<Option<crate::rqlite::StoredNewsRecord>>,
         result: Option<Result<Vec<NewsItem>, String>>,
         checked_at: Instant,
+        checked_at_unix: i64,
     },
-    PresenceChanged,
     TriggerClusterSync,
     FinishClusterSync {
         other_pods_viewers: Option<usize>,
@@ -275,10 +279,6 @@ impl AppState {
         reply_rx.await.unwrap_or_else(|_| self.published_state())
     }
 
-    pub(crate) fn notify_presence_changed(&self) {
-        let _ = self.actor_tx.try_send(ActorCommand::PresenceChanged);
-    }
-
     pub(crate) fn trigger_cluster_sync(&self) {
         let _ = self.actor_tx.try_send(ActorCommand::TriggerClusterSync);
     }
@@ -322,11 +322,44 @@ struct ActorModel {
     last_refresh_errors: Vec<String>,
     coordinator: RefreshCoordinator,
     news: PublishedNews,
+    news_version: Option<i64>,
     other_pods_viewers: usize,
     drain_waiters: Vec<oneshot::Sender<()>>,
 }
 
 impl ActorModel {
+    fn restore_news(&mut self, record: crate::rqlite::StoredNewsRecord, clock: &dyn Clock) -> bool {
+        let now = clock.now_unix();
+        let checked = record.checked_at_unix;
+        // A repeated sync must neither extend freshness nor undo a local failure backoff.
+        if self
+            .news_version
+            .is_some_and(|last| last >= checked && last <= now)
+        {
+            return false;
+        }
+        let valid_time = checked > 0 && checked <= now;
+        if !valid_time && self.news.items.is_some() {
+            return false;
+        }
+        let age = now.saturating_sub(checked);
+        let checked_at = if valid_time && age < NEWS_REFRESH_INTERVAL.as_secs() as i64 {
+            clock
+                .now_monotonic()
+                .checked_sub(Duration::from_secs(age as u64))
+        } else {
+            None
+        };
+        self.news_version = valid_time.then_some(checked);
+        self.news = PublishedNews {
+            checked_at,
+            items: Some(Arc::new(record.items)),
+            stale: record.stale || checked_at.is_none(),
+            refreshing: false,
+        };
+        true
+    }
+
     fn publish(&self, tx: &watch::Sender<Arc<PublishedState>>) -> Arc<PublishedState> {
         let next = Arc::new(PublishedState {
             price_state: self.price_state.clone(),
@@ -335,6 +368,8 @@ impl ActorModel {
             last_refresh_errors: self.last_refresh_errors.clone(),
             news: self.news.clone(),
             other_pods_viewers: self.other_pods_viewers,
+            price_json: OnceLock::new(),
+            news_json: Default::default(),
         });
         let _ = tx.send(next.clone());
         next
@@ -364,6 +399,7 @@ async fn run_state_actor(
         last_refresh_errors: Vec::new(),
         coordinator: RefreshCoordinator::default(),
         news: PublishedNews::default(),
+        news_version: None,
         other_pods_viewers: 0,
         drain_waiters: Vec::new(),
     };
@@ -375,12 +411,7 @@ async fn run_state_actor(
                     Ok(loaded) => {
                         model.price_state = Some(Arc::new(loaded));
                         if let Ok(Some(news_record)) = state.rqlite.load_news().await {
-                            model.news = PublishedNews {
-                                checked_at: Some(state.clock.now_monotonic()),
-                                items: Some(Arc::new(news_record.items)),
-                                stale: news_record.stale,
-                                refreshing: false,
-                            };
+                            model.restore_news(news_record, state.clock.as_ref());
                         }
                         model.publish(&watch_tx);
                         Ok(())
@@ -468,6 +499,12 @@ async fn run_state_actor(
                 model.publish(&watch_tx);
             }
             ActorCommand::FinishPriceRefresh { plan, result } => match *result {
+                PriceRefreshResult::LeaseFailed => {
+                    model.coordinator.lease_failed(&plan);
+                    model.last_refresh_succeeded = false;
+                    model.last_refresh_errors = vec!["Refresh coordination unavailable.".into()];
+                    model.finish_busy(&watch_tx);
+                }
                 PriceRefreshResult::LeasedOut {
                     lease_until_unix,
                     remote_state,
@@ -545,15 +582,19 @@ async fn run_state_actor(
                     tokio::spawn(async move {
                         let timed = tokio::time::timeout_at(deadline, async {
                             let now_unix = clock.now_unix();
-                            if let Ok(LeaseAttempt::HeldByOther { .. }) = rqlite
+                            match rqlite
                                 .try_acquire_lease("news", &instance_id, now_unix, 30)
                                 .await
                             {
-                                let remote = rqlite.load_news().await.ok().flatten();
-                                return (Some(remote), None);
+                                Ok(LeaseAttempt::Acquired) => (None, Some(fetch.await)),
+                                Ok(LeaseAttempt::HeldByOther { .. }) => {
+                                    (Some(rqlite.load_news().await.ok().flatten()), None)
+                                }
+                                Err(error) => (
+                                    None,
+                                    Some(Err(format!("news refresh lease unavailable: {error}"))),
+                                ),
                             }
-                            let fetched = fetch.await;
-                            (None, Some(fetched))
                         })
                         .await;
                         match timed {
@@ -563,6 +604,7 @@ async fn run_state_actor(
                                         leased_out: Some(remote),
                                         result: None,
                                         checked_at: clock.now_monotonic(),
+                                        checked_at_unix: clock.now_unix(),
                                     })
                                     .await;
                             }
@@ -577,6 +619,7 @@ async fn run_state_actor(
                                         leased_out: None,
                                         result: Some(result),
                                         checked_at: done_mono,
+                                        checked_at_unix: done_unix,
                                     })
                                     .await;
                             }
@@ -586,6 +629,7 @@ async fn run_state_actor(
                                         leased_out: None,
                                         result: Some(Err("RSS refresh deadline exceeded".into())),
                                         checked_at: clock.now_monotonic(),
+                                        checked_at_unix: clock.now_unix(),
                                     })
                                     .await;
                             }
@@ -599,16 +643,16 @@ async fn run_state_actor(
                 leased_out,
                 result,
                 checked_at,
+                checked_at_unix,
             } => {
                 if let Some(remote) = leased_out {
                     if let Some(record) = remote {
-                        model.news.items = Some(Arc::new(record.items));
-                        model.news.stale = record.stale;
-                        model.news.checked_at = Some(checked_at);
+                        model.restore_news(record, state.clock.as_ref());
                     }
                 } else if let Some(outcome) = result {
                     match outcome {
                         Ok(items) => {
+                            model.news_version = Some(checked_at_unix);
                             model.news.items = Some(Arc::new(items));
                             model.news.stale = false;
                         }
@@ -622,7 +666,7 @@ async fn run_state_actor(
                 model.news.refreshing = false;
                 model.publish(&watch_tx);
             }
-            ActorCommand::PresenceChanged | ActorCommand::TriggerClusterSync => {
+            ActorCommand::TriggerClusterSync => {
                 if !model.sync_in_flight && !state.is_stopping() {
                     model.sync_in_flight = true;
                     let rqlite = state.rqlite.clone();
@@ -692,12 +736,8 @@ async fn run_state_actor(
                 }
                 if !model.news.refreshing
                     && let Some(record) = news_record
-                    && (model.news.items.as_deref() != Some(&record.items)
-                        || model.news.stale != record.stale)
+                    && model.restore_news(record, state.clock.as_ref())
                 {
-                    model.news.items = Some(Arc::new(record.items));
-                    model.news.stale = record.stale;
-                    model.news.checked_at = Some(state.clock.now_monotonic());
                     changed = true;
                 }
                 if changed {
@@ -815,30 +855,32 @@ fn admit_price_refresh(
                         REFRESH_INTERVAL_SECONDS,
                     )
                     .await;
-                if let Ok(LeaseAttempt::HeldByOther { lease_until_unix }) = lease {
-                    // Another active replica owns the current refresh window in Raft.
-                    let loaded = task_state
-                        .rqlite
-                        .load_price_state_best_effort()
-                        .await
-                        .map(|(s, _)| s);
-                    let _ = actor_tx
-                        .send(ActorCommand::FinishPriceRefresh {
-                            plan: Box::new(plan),
-                            result: Box::new(PriceRefreshResult::LeasedOut {
-                                lease_until_unix,
-                                remote_state: loaded,
-                            }),
-                        })
-                        .await;
-                    return;
-                }
-                let (outcome, committed) =
-                    refresh_snapshot(&task_state, &plan.sources, cold_start).await;
+                let result = match lease {
+                    Ok(LeaseAttempt::Acquired) => {
+                        let (outcome, committed) =
+                            refresh_snapshot(&task_state, &plan.sources, cold_start).await;
+                        PriceRefreshResult::Completed { outcome, committed }
+                    }
+                    Ok(LeaseAttempt::HeldByOther { lease_until_unix }) => {
+                        let remote_state = task_state
+                            .rqlite
+                            .load_price_state_best_effort()
+                            .await
+                            .map(|(s, _)| s);
+                        PriceRefreshResult::LeasedOut {
+                            lease_until_unix,
+                            remote_state,
+                        }
+                    }
+                    Err(error) => {
+                        warn!(%error, "price refresh lease unavailable");
+                        PriceRefreshResult::LeaseFailed
+                    }
+                };
                 let _ = actor_tx
                     .send(ActorCommand::FinishPriceRefresh {
                         plan: Box::new(plan),
-                        result: Box::new(PriceRefreshResult::Completed { outcome, committed }),
+                        result: Box::new(result),
                     })
                     .await;
             });

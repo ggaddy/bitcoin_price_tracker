@@ -213,7 +213,7 @@ and `refresh_merges_the_latest_stored_observations_at_commit_time`.
 
 ## 6. Rotation, activation and provider cooldowns
 
-Implementation: `RefreshCoordinator::{begin, release_leased_out, complete}` in `refresh.rs`.
+Implementation: `RefreshCoordinator::{begin, lease_failed, release_leased_out, complete}` in `refresh.rs`.
 
 State: rotation tie-break cursor, optional `last_attempt`, optional
 `remote_lease_until`, four optional `next_eligible` deadlines, four
@@ -229,6 +229,7 @@ or `Cooling`.
 | Rotating | Gate open | Select the eligible provider with the oldest shared/local attempt timestamp (unknown or future timestamps first), breaking ties from the rotation cursor |
 | Either | No eligible providers | No plan; do not consume attempt or pending generation |
 | Either | Nonempty selection | Save rollback checkpoint; clear `remote_lease_until`; record last attempt; install start+10s eligibility for selected providers; advance cursor past each selection |
+| Dispatched | Raft lease request failed | Restore the provider cursor and eligibility, keep the ten-second attempt gate and retain the cached snapshot without dispatching |
 | Dispatched | Raft `prices` lease held by another replica (`HeldByOther`) | `release_leased_out`: restore cursor, `last_attempt`, and `next_eligible` from checkpoint; set `remote_lease_until` to `now + clamp(lease_until_unix - now_unix, 1..=10s)` |
 | Attempted provider | Completed success, even if storage fails | Record `local_last_attempt_unix`; reset its failure counter; retain preinstalled minimum deadline |
 | Attempted provider | Completed failure | Record `local_last_attempt_unix`; increment capped counter; cooldown from batch completion is 10/20/40/80/160/300s, then 300s |
@@ -674,7 +675,7 @@ events under a held response, timeout release and delivery on a later stop.
 Implementation: [`rqlite.rs`](../src/rqlite.rs), [`state.rs`](../src/state.rs).
 
 All `rqlite` reads and writes are non-blocking async HTTP batches via `reqwest`
-(1s connect / 3s request timeout; zero `spawn_blocking` threads or local file
+(2s connect / 4s request timeout, zero `spawn_blocking` threads or local file
 locks). `StateActor` owns `RefreshCoordinator` and `PublishedState` mutations,
 publishing immutable `Arc<PublishedState>` snapshots over `tokio::sync::watch`
 so cached `/`, `/api/price`, and `/api/news` readers never contend on async

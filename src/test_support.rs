@@ -103,6 +103,7 @@ pub(crate) struct MockRqliteData {
     pub(crate) provider_health: BTreeMap<String, MockHealthRow>,
     pub(crate) news_cache: Option<(String, i64, i64)>,
     pub(crate) refresh_leases: BTreeMap<String, (String, i64, i64)>,
+    pub(crate) presence_upserts: usize,
     pub(crate) pod_presence: BTreeMap<String, (i64, i64)>,
 }
 
@@ -135,7 +136,7 @@ impl PartialEq for MockSnapshotMeta {
 struct MockFaults {
     available: AtomicBool,
     quorum_lost: AtomicBool,
-    fail_writes: Mutex<Option<String>>,
+    fail_data_writes: Mutex<Option<String>>,
     fail_health_source: Mutex<Option<(String, String)>>,
     read_gate: Mutex<Option<Arc<Semaphore>>>,
 }
@@ -145,7 +146,7 @@ impl Default for MockFaults {
         Self {
             available: AtomicBool::new(true),
             quorum_lost: AtomicBool::new(false),
-            fail_writes: Mutex::new(None),
+            fail_data_writes: Mutex::new(None),
             fail_health_source: Mutex::new(None),
             read_gate: Mutex::new(None),
         }
@@ -201,8 +202,8 @@ impl MockRqlite {
         self.faults.quorum_lost.store(lost, Ordering::SeqCst);
     }
 
-    pub(crate) fn set_fail_writes(&self, error: Option<&str>) {
-        *self.faults.fail_writes.lock().unwrap() = error.map(ToString::to_string);
+    pub(crate) fn set_fail_data_writes(&self, error: Option<&str>) {
+        *self.faults.fail_data_writes.lock().unwrap() = error.map(ToString::to_string);
     }
 
     pub(crate) fn set_fail_health_source(&self, fault: Option<(&str, &str)>) {
@@ -263,7 +264,7 @@ async fn handle_mock_rqlite(
         }
     }
 
-    let fail_writes = faults.fail_writes.lock().unwrap().clone();
+    let fail_data_writes = faults.fail_data_writes.lock().unwrap().clone();
     let fail_health_source = faults.fail_health_source.lock().unwrap().clone();
 
     let mut guard = data.lock().unwrap();
@@ -282,7 +283,7 @@ async fn handle_mock_rqlite(
             &mut working,
             sql,
             args,
-            fail_writes.as_deref(),
+            fail_data_writes.as_deref(),
             fail_health_source.as_ref(),
         ) {
             Ok(rows) => results.push(json!({"rows": rows})),
@@ -363,7 +364,7 @@ fn execute_mock_sql(
     db: &mut MockRqliteData,
     sql: &str,
     args: &[Value],
-    fail_writes: Option<&str>,
+    fail_data_writes: Option<&str>,
     fail_health_source: Option<&(String, String)>,
 ) -> Result<Option<Vec<Value>>, String> {
     if sql == SQL_CREATE_SCHEMA_META
@@ -385,14 +386,14 @@ fn execute_mock_sql(
         return Ok(Some(rows));
     }
     if sql == SQL_UPSERT_SCHEMA_VERSION {
-        if let Some(err) = fail_writes {
+        if let Some(err) = fail_data_writes {
             return Err(err.to_string());
         }
         db.schema_version = Some(args[0].as_i64().ok_or("bad schema_version")?);
         return Ok(None);
     }
     if sql == SQL_SEED_PROVIDER_HEALTH {
-        if let Some(err) = fail_writes {
+        if let Some(err) = fail_data_writes {
             return Err(err.to_string());
         }
         let source = args[0].as_str().ok_or("bad source")?.to_string();
@@ -406,7 +407,7 @@ fn execute_mock_sql(
         return Ok(None);
     }
     if sql == SQL_PURGE_INVALID_QUOTES {
-        if let Some(err) = fail_writes {
+        if let Some(err) = fail_data_writes {
             return Err(err.to_string());
         }
         db.source_quotes
@@ -414,7 +415,7 @@ fn execute_mock_sql(
         return Ok(None);
     }
     if sql == SQL_UPSERT_SOURCE_QUOTE {
-        if let Some(err) = fail_writes {
+        if let Some(err) = fail_data_writes {
             return Err(err.to_string());
         }
         let source = args[0].as_str().ok_or("bad source")?.to_string();
@@ -459,7 +460,7 @@ fn execute_mock_sql(
         {
             return Err(err_msg.clone());
         }
-        if let Some(err) = fail_writes {
+        if let Some(err) = fail_data_writes {
             return Err(err.to_string());
         }
         let row = MockHealthRow {
@@ -476,7 +477,7 @@ fn execute_mock_sql(
         return Ok(None);
     }
     if sql == SQL_UPSERT_SNAPSHOT_META {
-        if let Some(err) = fail_writes {
+        if let Some(err) = fail_data_writes {
             return Err(err.to_string());
         }
         db.snapshot_meta = Some(MockSnapshotMeta {
@@ -533,7 +534,7 @@ fn execute_mock_sql(
         return Ok(Some(rows));
     }
     if sql == SQL_UPSERT_NEWS_CACHE {
-        if let Some(err) = fail_writes {
+        if let Some(err) = fail_data_writes {
             return Err(err.to_string());
         }
         let items_json = args[0].as_str().ok_or("bad items_json")?.to_string();
@@ -557,9 +558,7 @@ fn execute_mock_sql(
         return Ok(Some(rows));
     }
     if sql == SQL_UPSERT_LEASE {
-        if let Some(err) = fail_writes {
-            return Err(err.to_string());
-        }
+        // Isolate post-acquisition storage faults. Quorum loss still fails the entire transaction.
         let resource = args[0].as_str().ok_or("bad resource")?.to_string();
         let holder = args[1].as_str().ok_or("bad holder")?.to_string();
         let lease_until = args[2].as_i64().ok_or("bad lease_until")?;
@@ -594,7 +593,7 @@ fn execute_mock_sql(
         return Ok(Some(rows));
     }
     if sql == SQL_PRUNE_POD_PRESENCE {
-        if let Some(err) = fail_writes {
+        if let Some(err) = fail_data_writes {
             return Err(err.to_string());
         }
         let now_unix = args[0].as_i64().ok_or("bad now_unix")?;
@@ -602,12 +601,16 @@ fn execute_mock_sql(
         return Ok(None);
     }
     if sql == SQL_UPSERT_POD_PRESENCE {
-        if let Some(err) = fail_writes {
+        if let Some(err) = fail_data_writes {
             return Err(err.to_string());
         }
         let pod_id = args[0].as_str().ok_or("bad pod_id")?.to_string();
         let count = args[1].as_i64().ok_or("bad active_viewers")?;
         let until = args[2].as_i64().ok_or("bad lease_until")?;
+        db.presence_upserts += 1;
+        if std::env::var_os("BTC_LOAD_DIRECTORY").is_some() {
+            eprintln!("presence-upsert");
+        }
         db.pod_presence.insert(pod_id, (count, until));
         return Ok(None);
     }

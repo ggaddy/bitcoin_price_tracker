@@ -7,7 +7,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::watch;
 
 use crate::{config::VIEWER_TTL_SECONDS, models::PriceResponse, state::AppState};
 
@@ -17,23 +16,10 @@ struct PresenceInner {
     stream_viewers: usize,
 }
 
+#[derive(Default)]
 pub(crate) struct Presence {
     inner: Mutex<PresenceInner>,
     generation: AtomicU64,
-    change_tx: watch::Sender<u64>,
-    change_seq: AtomicU64,
-}
-
-impl Default for Presence {
-    fn default() -> Self {
-        let (change_tx, _) = watch::channel(0);
-        Self {
-            inner: Mutex::new(PresenceInner::default()),
-            generation: AtomicU64::new(0),
-            change_tx,
-            change_seq: AtomicU64::new(0),
-        }
-    }
 }
 
 impl Presence {
@@ -49,15 +35,6 @@ impl Presence {
         prune_inactive_viewers(&mut inner.viewers, now);
         inner.stream_viewers.saturating_add(inner.viewers.len())
     }
-
-    pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {
-        self.change_tx.subscribe()
-    }
-
-    fn notify_local_change(&self) {
-        let next = self.change_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.change_tx.send(next);
-    }
 }
 
 pub(crate) struct StreamPresenceGuard {
@@ -66,17 +43,13 @@ pub(crate) struct StreamPresenceGuard {
 
 impl Drop for StreamPresenceGuard {
     fn drop(&mut self) {
-        {
-            let mut inner = self
-                .state
-                .presence
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            inner.stream_viewers = inner.stream_viewers.saturating_sub(1);
-        }
-        self.state.presence.notify_local_change();
-        self.state.notify_presence_changed();
+        let mut inner = self
+            .state
+            .presence
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.stream_viewers = inner.stream_viewers.saturating_sub(1);
     }
 }
 
@@ -92,7 +65,10 @@ pub(crate) fn admit_stream(state: &AppState) -> Result<StreamPresenceGuard, Pres
         prune_inactive_viewers(&mut inner.viewers, now);
         let prev_local = inner.stream_viewers.saturating_add(inner.viewers.len());
         let cluster_total = prev_local.saturating_add(other_pods);
-        if cluster_total >= state.config.max_viewers {
+        // The body guard owns this local slot until the response is dropped.
+        if inner.stream_viewers >= state.config.max_streams()
+            || cluster_total >= state.config.max_viewers
+        {
             return Err(PresenceError::CapacityReached {
                 active_viewers: cluster_total,
             });
@@ -102,8 +78,6 @@ pub(crate) fn admit_stream(state: &AppState) -> Result<StreamPresenceGuard, Pres
             state.presence.generation.fetch_add(1, Ordering::SeqCst);
         }
     }
-    state.presence.notify_local_change();
-    state.notify_presence_changed();
     Ok(StreamPresenceGuard {
         state: state.clone(),
     })
@@ -139,7 +113,7 @@ pub(crate) async fn update_presence(
     }
     let include_price = payload.active && payload.include_price;
     let other_pods = state.published_state().other_pods_viewers;
-    let (active_viewers, count_changed) = {
+    let active_viewers = {
         let mut inner = state
             .presence
             .inner
@@ -167,15 +141,8 @@ pub(crate) async fn update_presence(
         if payload.active && prev_local == 0 && next_local > 0 {
             state.presence.generation.fetch_add(1, Ordering::SeqCst);
         }
-        (
-            next_local.saturating_add(other_pods),
-            prev_local != next_local,
-        )
+        next_local.saturating_add(other_pods)
     };
-    if count_changed {
-        state.presence.notify_local_change();
-        state.notify_presence_changed();
-    }
     // Only admitted active viewers may request a startup price. Release the
     // viewer lock before contacting the state actor or performing network I/O.
     let price = if include_price {

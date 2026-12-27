@@ -225,18 +225,23 @@ price work through its commit within the same configured HTTP shutdown budget.
   [`src/presence.rs`](../src/presence.rs)): Primary Server-Sent Events
   (`text/event-stream`, `Cache-Control: no-store`, `X-Accel-Buffering: no`)
   endpoint consumed by [`src/dashboard.js`](../src/dashboard.js). Admits an RAII
-  `StreamPresenceGuard` against `MAX_VIEWERS` (returning `429` + `Retry-After: 15`
+  `StreamPresenceGuard` against the local stream cap and `MAX_VIEWERS`
+  (returning `429` + `Retry-After: 15`
   at capacity or `503` + `Retry-After: 1` during shutdown), immediately emits
   `event: price` (`PriceResponse` JSON) and `event: news` (`FeedResponse` JSON),
-  streams subsequent `tokio::sync::watch` state and viewer-count transitions
-  without client polling, emits `event: ping` (`data: 1`) every `15s`, and
+  pushes changed prices and headlines immediately, and sends `event: viewers`
+  with a decimal count when the two-second sample changes. Viewer-only events
+  leave quote ages intact. The stream emits `event: ping` (`data: 1`) every 15s and
   terminates cleanly on client disconnect or server `SIGTERM`.
 - **`GET /api/news`** ([`src/news.rs`](../src/news.rs)): Serves a
   server-parsed Bitcoin.com RSS cache published over `tokio::sync::watch` and
-  persisted to `rqlite`
-  (`{"items": [{"title": "...", "link": "...", "pub_date": "..." | null}, ...], "stale": bool, "refreshing": bool}`,
-  trimmed to at most 30 validated `http`/`https` headline items,
-  `Cache-Control: no-store`). Returns HTTP `200` when cached items are present
+  persisted to `rqlite`. The response is
+  `{"items": [{"title": "...", "link": "...", "pub_date": "..." | null}, ...], "stale": bool, "refreshing": bool}`.
+  It includes up to 30 validated `http`/`https` headline items. Titles,
+  normalized links and publication dates are limited to 2,048, 4,096 and 128
+  bytes respectively. Startup and peer sync retain the original check time.
+  Expired or invalid times require revalidation. Responses use
+  `Cache-Control: no-store`. The route returns HTTP `200` when cached items are present
   (including stale cache) or `503` when empty; adds `Retry-After: 1` whenever a
   single background refresh (12-second timeout, 2 MiB body cap, 5-minute
   refresh/failure interval) is in flight on an empty cache.

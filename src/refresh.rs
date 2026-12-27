@@ -472,6 +472,12 @@ impl RefreshCoordinator {
         })
     }
 
+    pub(crate) fn lease_failed(&mut self, plan: &RefreshPlan) {
+        // Keep the ten-second attempt gate, but no provider was actually called.
+        self.next_source = plan.rollback.next_source;
+        self.next_eligible = plan.rollback.next_eligible;
+    }
+
     pub(crate) fn release_leased_out(
         &mut self,
         plan: &RefreshPlan,

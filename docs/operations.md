@@ -58,13 +58,19 @@ Raft cluster (`RQLITE_URL`):
 - **Refresh leases (`refresh_leases`):** Before polling upstream exchanges or
   RSS feeds, a replica atomically claims an expiring Raft lease keyed by
   resource (`prices`, `news`) using its `INSTANCE_ID` (defaults to `HOSTNAME`,
-  falling back to `local`). Replicas that observe an unexpired lease held by
-  another pod skip upstream polling and synchronize from `rqlite`.
+  falling back to `tracker-<pid>`). Replicas that observe an unexpired lease held by
+  another pod skip upstream polling and synchronize from `rqlite`. Only a
+  confirmed lease owner may fetch prices or RSS. On lease errors, each replica
+  retains cached data and applies the usual ten-second price attempt gate or
+  five-minute news failure backoff.
 - **Cluster viewer presence (`pod_presence`):** Each replica maintains its own
   in-memory viewer map (`std::sync::Mutex`) and periodically publishes its
   aggregated local active-viewer count to `pod_presence` (`<= 1` write every
   2 seconds per pod), reading the sum of live remote pods' viewers without
-  replicating individual session heartbeats through Raft.
+  replicating individual session heartbeats through Raft. Joins and departures
+  change local counts immediately. The timer samples the latest total even when
+  background provider refresh is disabled. Peer counts are eventually consistent.
+  A slow database can delay updates beyond the two-second tick.
 - **Schema initialization:** Startup atomically initializes schema version `1`
   in `schema_meta` via `POST /db/request?transaction` and refuses unsupported
   newer schema versions.
@@ -105,15 +111,15 @@ with the offending variable name.
 
 | Environment variable | Default | Accepted values |
 | --- | --- | --- |
-| `RQLITE_URL` | `http://127.0.0.1:4001` | `http://` or `https://` `rqlite` base URL with host (no credentials, query, or fragment) |
-| `INSTANCE_ID` | `$HOSTNAME` if non-empty, else `local` | 1–128 printable ASCII identifier for `refresh_leases` and `pod_presence` |
+| `RQLITE_URL` | `http://127.0.0.1:4001` | `http://` or `https://` `rqlite` origin with host and optional port (no credentials, path, query or fragment) |
+| `INSTANCE_ID` | `$HOSTNAME` if non-empty, else `tracker-<pid>` | 1–128 byte identifier for `refresh_leases` and `pod_presence` |
 | `BIND_ADDRESS` | `0.0.0.0:3000` | IP address and port `1`–`65535` (IPv6 example: `[::1]:3000`) |
-| `MAX_VIEWERS` | `1000` | `1`–`100000` per replica |
+| `MAX_VIEWERS` | `1000` | `1`–`100000` against the local count plus the latest peer count |
 | `REQUESTS_PER_SECOND` | `250` | `1`–`10000` per request group |
 | `REQUEST_CONCURRENCY` | `64` | `1`–`1024` per request group |
 | `MAX_CONNECTIONS` | `512` | `1`–`4096` remote TCP connections (plus `min(MAX_CONNECTIONS, 4)` loopback slots) |
 | `SHUTDOWN_SECONDS` | `25` | `1`–`120` |
-| `BACKGROUND_REFRESH` | `true` | `true`/`1` or `false`/`0` (startup pre-warm + periodic 10s price / 5m RSS refresh + 2s cluster sync) |
+| `BACKGROUND_REFRESH` | `true` | `true`/`1` or `false`/`0` (startup pre-warm + periodic 10s price / 5m RSS refresh) |
 | `RUST_LOG` | `bitcoin_price_tracker=info` locally; `info` in image | `tracing-subscriber` env filter |
 
 ### Request budgets and connection bounds
@@ -123,6 +129,13 @@ with the offending variable name.
   hide, client disconnect, or graceful server shutdown), sharing `MAX_VIEWERS`
   with TTL-pruned `POST /api/presence` sessions (TTL 15s). At `MAX_VIEWERS`, new
   SSE streams and new sessions receive HTTP `429` with `Retry-After: 15`.
+  A second limit reserves one sixteenth of each pod's ordinary sockets (rounded
+  up) for short requests. By default 480 of 512 can carry streams. Beyond this,
+  new streams receive the same `429` and close the connection. Setting
+  `MAX_CONNECTIONS=1` leaves no room for SSE. With two default replicas the
+  theoretical stream ceiling is 960 before accounting for routing imbalance,
+  ordinary traffic or pod replacement. Check the logged `max_streams`, observe
+  rejection rates and test with one pod unavailable before changing limits.
 - **Route groups ([src/limits.rs](../src/limits.rs)):** `/api/price`,
   `/api/events` + `/api/presence`, `/api/news`, `/health` + `/ready`, and UI/assets (`/`, `/assets/*`) each
   have independent token buckets (burst up to 1 second's allowance) and
